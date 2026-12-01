@@ -68,6 +68,32 @@ def test_openrouter_mode_models_endpoint_and_local_tokenizer(monkeypatch):
     assert levels_loader.resolve_backend_model(
         "gemma-e4b", provider=cfg.provider, model_map_raw=cfg.model_map_raw
     ) == "google/gemini-2.5-flash"
+    assert (
+        levels_loader.resolve_backend_model("gemma-26b", provider="openrouter")
+        == "google/gemma-4-26b-a4b-it"
+    )
+    assert (
+        levels_loader.resolve_backend_model("gemma-4-26b", provider="openrouter")
+        == "google/gemma-4-26b-a4b-it"
+    )
+    assert (
+        levels_loader.resolve_backend_model("gemma-31b", provider="openrouter")
+        == "google/gemma-4-31b-it"
+    )
+    assert (
+        levels_loader.resolve_backend_model("qwen3.5-9b", provider="openrouter")
+        == "qwen/qwen3.5-9b"
+    )
+    assert (
+        levels_loader.resolve_backend_model("qwen-3.5-9b", provider="openrouter")
+        == "qwen/qwen3.5-9b"
+    )
+    assert (
+        levels_loader.resolve_backend_model(
+            "google/gemma-4-26b-a4b-it", provider="openrouter"
+        )
+        == "google/gemma-4-26b-a4b-it"
+    )
 
 
 def test_openrouter_chat_strips_llama_params_and_normalizes_v1_url(monkeypatch):
