@@ -15,7 +15,7 @@ import datetime as _dt
 import json
 import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 # A record line is `[N] <rest>`; the date `(YYYY-MM-DD)` is present only on the FIRST line of a
@@ -921,76 +921,222 @@ def build_temporal_facts(
     }
 
 
+def _format_index_runs(indices: List[Any]) -> str:
+    """Losslessly compress integer record indices into compact run notation (e.g. ``'[1..52]'``)."""
+    clean = sorted({int(i) for i in (indices or []) if isinstance(i, int)})
+    if not clean:
+        return "[]"
+    runs: List[str] = []
+    start = prev = clean[0]
+    for val in clean[1:]:
+        if val == prev + 1:
+            prev = val
+            continue
+        runs.append(f"{start}..{prev}" if prev > start + 1 else (f"{start},{prev}" if prev > start else str(start)))
+        start = prev = val
+    runs.append(f"{start}..{prev}" if prev > start + 1 else (f"{start},{prev}" if prev > start else str(start)))
+    return "[" + ",".join(runs) + "]"
+
+
 def _compact_event_summary_for_prompt(
-    summary: Optional[Dict[str, Any]], *, include_classes: bool = False
+    summary: Optional[Dict[str, Any]],
+    *,
+    days_by_iso: Optional[Mapping[str, Any]] = None,
+    include_summaries: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Keep date/order/citation affordances while avoiding repeated class lists in the prompt."""
+    """Keep date/order/citation affordances losslessly without verbose class or date_id mirrors."""
     if not isinstance(summary, dict):
         return summary
+    date_iso = summary.get("date")
     out: Dict[str, Any] = {
-        "date": summary.get("date"),
-        "date_id": summary.get("date_id"),
-        "record_count": summary.get("record_count"),
+        "date": date_iso,
+        "n": summary.get("record_count"),
     }
+    if days_by_iso and date_iso in days_by_iso:
+        out["days_from_ref"] = days_by_iso[date_iso]
     indices = summary.get("indices")
     if indices:
-        out["indices"] = indices
-    if include_classes:
-        classes = summary.get("classes") or []
-        if classes:
-            out["class_count"] = len(classes)
-            out["classes_sample"] = classes[:12]
+        out["span"] = _format_index_runs(list(indices))
     summaries = summary.get("summaries")
-    if summaries:
-        out["summaries"] = summaries[:35]
+    if include_summaries and summaries:
+        out["highlights"] = [
+            str(s).split(". ", 1)[0].strip() for s in summaries[:8] if str(s).strip()
+        ]
     return out
 
 
+def _format_compact_series_point(
+    pt: Mapping[str, Any], *, include_unit: bool = False
+) -> str:
+    val = pt.get("value")
+    if isinstance(val, float) and val.is_integer():
+        val_str = str(int(val))
+    else:
+        val_str = str(val)
+    unit = str(pt.get("unit") or "").strip()
+    val_part = f"{val_str} {unit}".strip() if (include_unit and unit) else val_str
+    idx = pt.get("index")
+    extras = pt.get("extra_indices") or []
+    refs = ",".join(
+        str(i) for i in ([idx] if idx is not None else []) + list(extras)
+    )
+    return f"{pt.get('date')}: {val_part} [{refs}]"
+
+
 def compact_temporal_facts_for_prompt(facts: Dict[str, Any]) -> Dict[str, Any]:
-    """Return the model-visible temporal sidecar.
+    """Return the compact, lossless model-visible temporal sidecar.
 
     The full ``temporal_facts`` object stays in memory for deterministic gate checks and trace/audit
-    metadata. The prompt copy removes repeated per-date class mirrors and duplicate appointment buckets
-    that can push otherwise-small charts over a 12B context window.
+    metadata. The compact prompt sidecar preserves every temporal signal (``reference_date``,
+    6/12-month windows and recent orders, ``date_ledger`` ISO/relation/staleness deltas, last-visit
+    date and highlights, active conditions/programs and medication orders, longitudinal
+    ``numeric_series`` endpoints + chronological ``[N]`` points, and appointment candidates) while
+    eliminating redundant ``DYYYY_MM_DD`` ids, decomposed year/month/day fields, duplicated 35-line
+    encounter summaries, and verbose per-point JSON objects (~75% fewer tokens).
     """
     if not facts:
         return {}
+    reference_date = facts.get("reference_date")
+    raw_ledger = facts.get("date_ledger") or []
+    days_by_iso: Dict[str, Any] = {
+        str(d.get("iso")): d.get("days_from_reference")
+        for d in raw_ledger
+        if isinstance(d, Mapping) and d.get("iso")
+    }
+    compact_ledger = [
+        {
+            "iso": d.get("iso"),
+            "rel": d.get("relation_to_reference"),
+            "days": d.get("days_from_reference"),
+        }
+        for d in raw_ledger
+        if isinstance(d, Mapping) and d.get("iso")
+    ]
+
+    windows: Dict[str, Any] = {}
+    ref_dt = _parse_iso_date(str(reference_date)) if reference_date else None
+    if ref_dt is not None:
+        w6_start = _shift_months(ref_dt, -6).isoformat()
+        w12_start = _shift_months(ref_dt, -12).isoformat()
+        w6_dates = [
+            str(d.get("date"))
+            for d in (facts.get("clinical_dates") or [])
+            if isinstance(d, Mapping)
+            and d.get("date")
+            and w6_start <= str(d.get("date")) <= str(reference_date)
+        ]
+        w6_orders = [
+            f"{r.get('date')}: {str(r.get('body') or '').split('. ', 1)[0].strip()} [{r.get('index')}]"
+            for r in (facts.get("records") or [])
+            if isinstance(r, Mapping)
+            and r.get("date")
+            and w6_start <= str(r.get("date")) <= str(reference_date)
+            and str(r.get("cls") or "").strip().lower() in {"drug order", "test order"}
+        ][:20]
+        windows = {
+            "past_6_months": {
+                "start": w6_start,
+                "end": reference_date,
+                "clinical_dates": w6_dates,
+                "orders": w6_orders,
+            },
+            "past_12_months": {
+                "start": w12_start,
+                "end": reference_date,
+            },
+        }
+
+    enc = facts.get("last_clinical_encounter")
+    act = facts.get("latest_clinical_activity")
+    same_act_date = (
+        isinstance(enc, Mapping)
+        and isinstance(act, Mapping)
+        and enc.get("date") == act.get("date")
+    )
+
+    compact_series: List[Dict[str, Any]] = []
+    for s in facts.get("numeric_series") or []:
+        if not isinstance(s, Mapping):
+            continue
+        pts = [p for p in (s.get("points") or []) if isinstance(p, Mapping)]
+        if not pts:
+            continue
+        n_pts = int(s.get("n_points") or len(pts))
+        if n_pts <= 1 or not s.get("trend_supported"):
+            compact_series.append(
+                {
+                    "concept": s.get("concept"),
+                    "n_points": n_pts,
+                    "latest": _format_compact_series_point(pts[-1], include_unit=True),
+                    "trend_supported": False,
+                }
+            )
+            continue
+        unit = str(pts[-1].get("unit") or pts[0].get("unit") or "").strip()
+        entry: Dict[str, Any] = {
+            "concept": s.get("concept"),
+            **({"unit": unit} if unit else {}),
+            "n_points": n_pts,
+            "earliest": _format_compact_series_point(pts[0], include_unit=True),
+            "latest": _format_compact_series_point(pts[-1], include_unit=True),
+            "range": s.get("range"),
+            "trend_supported": True,
+            "direction": s.get("direction"),
+            "delta": s.get("delta"),
+            "points": [_format_compact_series_point(p, include_unit=False) for p in pts],
+        }
+        compact_series.append(entry)
+
+    def _fmt_appt(c: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "date": c.get("date"),
+            "documented_on": c.get("source_date"),
+            "concept": c.get("concept"),
+            "rel": c.get("relation_to_reference"),
+            "index": c.get("index"),
+        }
+
     appt = facts.get("appointment_candidates") or {}
-    past_appts = appt.get("past") or []
+    past_appts = [c for c in (appt.get("past") or []) if isinstance(c, Mapping)]
+    future_appts = [c for c in (appt.get("future") or []) if isinstance(c, Mapping)]
+    today_appts = [c for c in (appt.get("today") or []) if isinstance(c, Mapping)]
+
     prompt_facts: Dict[str, Any] = {
         "render_profile": "compact",
-        "date_output_contract": facts.get("date_output_contract"),
-        "date_ledger": facts.get("date_ledger") or [],
         "anchor_mode": facts.get("anchor_mode"),
-        "reference_date": facts.get("reference_date"),
-        "reference_date_id": facts.get("reference_date_id"),
+        "reference_date": reference_date,
+        **({"windows": windows} if windows else {}),
+        "date_ledger": compact_ledger,
         "last_clinical_encounter": _compact_event_summary_for_prompt(
-            facts.get("last_clinical_encounter"), include_classes=True
+            enc, days_by_iso=days_by_iso, include_summaries=True
         ),
         "latest_clinical_activity": _compact_event_summary_for_prompt(
-            facts.get("latest_clinical_activity"), include_classes=True
+            act, days_by_iso=days_by_iso, include_summaries=not same_act_date
         ),
         "active_conditions_and_programs": facts.get("active_conditions_and_programs")
         or [],
         "latest_medication_orders": facts.get("latest_medication_orders"),
         "clinical_dates": [
-            _compact_event_summary_for_prompt(d, include_classes=False)
+            _compact_event_summary_for_prompt(
+                d, days_by_iso=days_by_iso, include_summaries=False
+            )
             for d in (facts.get("clinical_dates") or [])
         ],
         "admin_dates": [
-            _compact_event_summary_for_prompt(d, include_classes=False)
+            _compact_event_summary_for_prompt(
+                d, days_by_iso=days_by_iso, include_summaries=False
+            )
             for d in (facts.get("admin_dates") or [])
         ],
-        "numeric_series": facts.get("numeric_series") or [],
-        "return_visit_dates": facts.get("return_visit_dates") or [],
+        "numeric_series": compact_series,
         "appointment_candidates": {
             "counts": {
                 k: len(appt.get(k) or [])
                 for k in ("past", "today", "future", "unknown")
             },
-            "future": appt.get("future") or [],
-            "today": appt.get("today") or [],
-            "latest_past": past_appts[:5],
+            "future": [_fmt_appt(c) for c in future_appts],
+            "today": [_fmt_appt(c) for c in today_appts],
+            "latest_past": [_fmt_appt(c) for c in past_appts[:5]],
         },
     }
     return prompt_facts

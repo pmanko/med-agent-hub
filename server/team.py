@@ -33,6 +33,7 @@ from .context_sources import (
     ChatTokenCounter,
     ContextSourceError,
     InsufficientContextError,
+    is_chart_message,
 )
 from .levels_loader import resolve_backend_model
 from .prompt_loader import load_prompt
@@ -1789,11 +1790,20 @@ async def _prepare_chat_payload(
         payload["tool_choice"] = "auto"
     if response_format is not None:
         payload["response_format"] = response_format
-    if not is_remote:
+    is_ollama_target = str(upstream_model or "").startswith("ollama/") or (
+        (llm_config.provider or "").strip().lower() == "ollama"
+    )
+    if not is_remote and not is_ollama_target:
         if repeat_penalty is not None:
             payload["repeat_penalty"] = repeat_penalty
         if dry_multiplier is not None:
             payload["dry_multiplier"] = dry_multiplier
+    ollama_num_ctx = int(getattr(llm_config, "ollama_num_ctx", 0) or 0)
+    if ollama_num_ctx > 0 and (
+        is_ollama_target
+        or (llm_config.provider or "").strip().lower() in {"ollama", "litellm"}
+    ):
+        payload["num_ctx"] = ollama_num_ctx
 
     budget = _CHAT_BUDGET.get()
     if budget is not None:
@@ -2789,6 +2799,100 @@ def _regate_after_rewrite(
     )
 
 
+def _coalesce_consecutive_user_messages(
+    msgs: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Ensure no two ``role: 'user'`` messages appear back-to-back in chat turns."""
+    out: List[Dict[str, Any]] = []
+    for raw in msgs:
+        msg = dict(raw)
+        if (
+            out
+            and msg.get("role") == "user"
+            and out[-1].get("role") == "user"
+            and isinstance(out[-1].get("content"), str)
+            and isinstance(msg.get("content"), str)
+        ):
+            prev = out[-1]["content"].rstrip()
+            curr = msg["content"].lstrip()
+            out[-1] = {
+                **out[-1],
+                "content": f"{prev}\n\n{curr}" if prev and curr else (prev or curr),
+            }
+        else:
+            out.append(msg)
+    return out
+
+
+def _turn_supplement_suffix(
+    base_messages: Sequence[Mapping[str, Any]], existing_text: str = ""
+) -> str:
+    """Render turn-specific supplemental snippets deferred from the patient-invariant prefix."""
+    parts: List[str] = []
+    turn_gathered = _extract_turn_gathered(base_messages)
+    if turn_gathered and turn_gathered not in existing_text:
+        parts.append(turn_gathered.strip())
+    turn_chart = _extract_turn_chart(base_messages)
+    if turn_chart and turn_chart.strip() not in existing_text:
+        parts.append(_TURN_RECORDS_HEADER + turn_chart.rstrip("\n"))
+    return "\n\n".join(part for part in parts if part)
+
+
+def _answer_messages(
+    base_messages: Sequence[Mapping[str, Any]],
+    answer_instruction: str,
+    gathered: str,
+    *,
+    extra_msgs: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Build ``[system(invariant_prefix + answer_instruction), user(Q1), assistant(A1), ..., user(Q_t + turn_extras)]``.
+
+    Keeping ``messages[0]`` a single ``role: 'system'`` message with all patient-invariant
+    evidence plus the static synthesis instructions makes the entire prefix identical across
+    every single-turn and multi-turn question on the same patient, while folding turn-specific
+    supplemental snippets into the final ``user`` message avoids consecutive ``user`` turns.
+    """
+    has_gathered = not gathered or any(
+        isinstance(m.get("content"), str) and gathered in m["content"]
+        for m in base_messages
+    )
+    system_parts: List[str] = []
+    turn_inputs: List[Mapping[str, Any]] = []
+    for message in base_messages:
+        if message.get("role") == "system":
+            text = str(message.get("content") or "").strip()
+            if text:
+                system_parts.append(text)
+        else:
+            turn_inputs.append(message)
+    if not has_gathered and gathered:
+        system_parts.append(gathered.strip())
+    if answer_instruction and answer_instruction.strip() not in system_parts:
+        system_parts.append(answer_instruction.strip())
+
+    turns = _coalesce_consecutive_user_messages(turn_inputs)
+    if turns and turns[-1].get("role") == "user" and isinstance(turns[-1].get("content"), str):
+        base_q = turns[-1]["content"]
+        suffix = _turn_supplement_suffix(base_messages, base_q)
+        if suffix:
+            turns[-1] = {
+                **turns[-1],
+                "content": f"{base_q.rstrip()}\n\n{suffix}" if base_q.strip() else suffix,
+            }
+    else:
+        suffix = _turn_supplement_suffix(base_messages, "")
+        turns.append({"role": "user", "content": suffix or "Please answer from the chart."})
+
+    if extra_msgs:
+        turns = _coalesce_consecutive_user_messages([*turns, *extra_msgs])
+
+    out: List[Dict[str, Any]] = []
+    if system_parts:
+        out.append({"role": "system", "content": "\n\n".join(system_parts)})
+    out.extend(turns)
+    return out
+
+
 async def _synthesize_answer(
     client: httpx.AsyncClient,
     synth_model: str,
@@ -2806,9 +2910,11 @@ async def _synthesize_answer(
     """Answer synthesis bound to chartsearchai's response_format. Returns the (answer_text,
     citations, blocks) parsed from the envelope. FAIL-OPEN: returns ("", [], []) on any error.
     """
-    user = with_gathered(answer_instruction, gathered, base_messages)
-    messages = (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    messages = _answer_messages(
+        base_messages,
+        answer_instruction,
+        gathered,
+        extra_msgs=extra_msgs,
     )
     try:
         msg = await _chat(
@@ -2872,9 +2978,11 @@ async def _synthesize_answer_stream(
         yield ("result", result)
         return
 
-    user = with_gathered(answer_instruction, gathered, base_messages)
-    messages = (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    messages = _answer_messages(
+        base_messages,
+        answer_instruction,
+        gathered,
+        extra_msgs=extra_msgs,
     )
     extractor = _AnswerJsonDeltaExtractor()
     raw_pieces: List[str] = []
@@ -2958,17 +3066,49 @@ def _indepth_messages(
     *,
     extra_msgs: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    user = with_gathered(
-        indepth_instruction
-        + "\n\n=== DIRECT ANSWER (elaborate THIS; do not restate it) ===\n"
-        + answer_text,
-        gathered,
-        base_messages,
-        header="=== GATHERED KB / EVIDENCE ===\n",
+    has_gathered = not gathered or any(
+        isinstance(m.get("content"), str) and gathered in m["content"]
+        for m in base_messages
     )
-    return (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    system_parts: List[str] = []
+    turn_inputs: List[Mapping[str, Any]] = []
+    for message in base_messages:
+        if message.get("role") == "system":
+            text = str(message.get("content") or "").strip()
+            if text:
+                system_parts.append(text)
+        else:
+            turn_inputs.append(message)
+    if not has_gathered and gathered:
+        system_parts.append("=== GATHERED KB / EVIDENCE ===\n" + gathered.strip())
+    if indepth_instruction and indepth_instruction.strip() not in system_parts:
+        system_parts.append(indepth_instruction.strip())
+
+    turns = _coalesce_consecutive_user_messages(turn_inputs)
+    direct_answer_section = (
+        "=== DIRECT ANSWER (elaborate THIS; do not restate it) ===\n" + answer_text
     )
+    if turns and turns[-1].get("role") == "user" and isinstance(turns[-1].get("content"), str):
+        base_q = turns[-1]["content"]
+        supp = _turn_supplement_suffix(base_messages, base_q)
+        tail = "\n\n".join(part for part in (supp, direct_answer_section) if part)
+        turns[-1] = {
+            **turns[-1],
+            "content": f"{base_q.rstrip()}\n\n{tail}" if base_q.strip() else tail,
+        }
+    else:
+        supp = _turn_supplement_suffix(base_messages, "")
+        tail = "\n\n".join(part for part in (supp, direct_answer_section) if part)
+        turns.append({"role": "user", "content": tail})
+
+    if extra_msgs:
+        turns = _coalesce_consecutive_user_messages([*turns, *extra_msgs])
+
+    out: List[Dict[str, Any]] = []
+    if system_parts:
+        out.append({"role": "system", "content": "\n\n".join(system_parts)})
+    out.extend(turns)
+    return out
 
 
 async def _validate_answer_label(
@@ -3140,16 +3280,30 @@ class _PrefixContent(str):
 
     turn_chart: str = ""
     turn_gathered: str = ""
+    caller_system: str = ""
+    is_records_prefix: bool = True
 
 
 def _with_turn_chart_attr(
-    content: str, turn_chart: str, turn_gathered: str = ""
+    content: str,
+    turn_chart: str,
+    turn_gathered: str = "",
+    *,
+    caller_system: str = "",
+    is_records_prefix: bool = False,
 ) -> str:
-    if not turn_chart and not turn_gathered:
+    if (
+        not turn_chart
+        and not turn_gathered
+        and not caller_system
+        and not is_records_prefix
+    ):
         return str(content)
     wrapped = _PrefixContent(content)
     wrapped.turn_chart = turn_chart
     wrapped.turn_gathered = turn_gathered
+    wrapped.caller_system = caller_system
+    wrapped.is_records_prefix = is_records_prefix
     return wrapped
 
 
@@ -3181,12 +3335,13 @@ def with_turn_records(instruction: str, turn_chart: str) -> str:
 def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
     """Partition rendered chart lines into (patient_invariant_prefix_chart, turn_specific_chart).
 
-    When ``gathered`` (chart-wide temporal facts) leads ``msg[0]``, keeping ``msg[0]`` strictly
-    patient-invariant lets the inference engine reuse the prompt prefix KV cache across questions
-    and multi-turn conversations on the same patient. Question-triggered supplemental records
-    (``KnowledgeReference``, ``DrugReference``) and question-selected subsets of larger patient
-    charts are deferred to the trailing turn instruction message (``msg[-1]``) with their
-    canonical ``[N]`` indices preserved.
+    When the patient chart is complete (all patient records fit within the context budget),
+    every patient record ``[1]..[P]`` stays in ``messages[0]`` (``role: 'system'``) so the
+    prefix is 100% question-invariant across single-turn and multi-turn queries on that
+    patient, while question-triggered supplemental records (``KnowledgeReference``,
+    ``DrugReference``) are deferred to the trailing user turn. When an oversized chart had
+    to be query-sliced, mandatory safety records remain in ``messages[0]`` and query-selected
+    records move to the trailing user turn with their canonical ``[N]`` indices preserved.
     """
     if not gathered or not chart:
         return chart, ""
@@ -3228,25 +3383,22 @@ def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
     supp_entries = [e for e in entries if e[2]]
     patient_indices = [e[0] for e in patient_entries]
     is_contiguous_from_one = patient_indices == list(range(1, len(patient_entries) + 1))
-    has_invariant_patient = any(e[3] for e in patient_entries)
-    if len(patient_entries) < 2 and not has_invariant_patient:
-        return chart, ""
-    needs_patient_split = (
-        len(patient_entries) > 8
-        or (not is_contiguous_from_one and has_invariant_patient)
-        or (bool(patient_indices) and max(patient_indices) > 32)
+    explicit_complete = getattr(chart, "patient_complete", None)
+    patient_complete = (
+        bool(explicit_complete)
+        if explicit_complete is not None
+        else is_contiguous_from_one
     )
 
-    if not needs_patient_split and not supp_entries:
-        return chart, ""
-
-    if needs_patient_split:
+    if patient_complete:
+        if not supp_entries:
+            return chart, ""
+        prefix_entries = patient_entries
+        turn_entries = supp_entries
+    else:
         prefix_entries = [e for e in patient_entries if e[3]]
         prefix_indices = {e[0] for e in prefix_entries}
         turn_entries = [e for e in entries if e[0] not in prefix_indices]
-    else:
-        prefix_entries = patient_entries
-        turn_entries = supp_entries
 
     if not turn_entries:
         return chart, ""
@@ -3263,11 +3415,12 @@ def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
 
 
 def records_message(chart: str, gathered: str = "") -> Dict[str, Any]:
-    """The context message every stage sends first, so the router reads it once.
+    """The system context message every stage sends first, so the inference engine caches it once.
 
-    Gathered evidence (the chart-wide temporal facts, then any team notes) comes before
-    the patient-invariant records, while question-specific records are carried in the
-    trailing stage instruction so later answers on the same chart reuse the prefix.
+    Gathered evidence (the chart-wide temporal facts, terminology glossary, and any team notes)
+    leads the ``system`` prefix alongside patient-invariant records ``[1]..[P]``, while
+    question-triggered supplemental or query-sliced overflow records are deferred to the
+    trailing ``user`` turn so subsequent single-turn and multi-turn requests reuse the KV cache.
     """
     prefix_chart, turn_chart = split_chart_for_prefix(chart, gathered)
     content = (
@@ -3277,8 +3430,10 @@ def records_message(chart: str, gathered: str = "") -> Dict[str, Any]:
         + (prefix_chart or "(none)")
     )
     return {
-        "role": "user",
-        "content": _with_turn_chart_attr(content, turn_chart),
+        "role": "system",
+        "content": _with_turn_chart_attr(
+            content, turn_chart, is_records_prefix=True
+        ),
     }
 
 
@@ -4170,9 +4325,18 @@ async def _gather_evidence(
     # The tool loop runs under the orchestrator's OWN system prompt — not chartsearchai's envelope
     # prompt, which biases a small model toward answering immediately. The caller's `messages` is
     # left untouched for the synthesis prefix.
+    orch_system_content = (
+        f"{orchestrator_system}\n\n{CHART_MARKER}\n{chart}"
+        if chart
+        else orchestrator_system
+    )
+    orch_turns = _coalesce_consecutive_user_messages(
+        [m for m in messages if m.get("role") != "system" and not is_chart_message(m)]
+    )
     loop_messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": orchestrator_system}
-    ] + [m for m in messages if m.get("role") != "system"]
+        {"role": "system", "content": orch_system_content},
+        *orch_turns,
+    ]
     tools = _tool_definitions(has_expert)
 
     try:

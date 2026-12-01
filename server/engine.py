@@ -570,28 +570,47 @@ def _replace_chart_message(
     gathered: str = "",
     turn_gathered: str = "",
 ) -> List[Dict[str, Any]]:
-    out = [
-        message
-        for message in messages
-        if not (
-            message.get("role") == "user"
-            and isinstance(message.get("content"), str)
-            and is_chart_message(message)
-        )
-    ]
+    caller_system_parts: List[str] = []
+    out: List[Dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if isinstance(content, str) and is_chart_message(message):
+            prior_caller = getattr(content, "caller_system", "")
+            if prior_caller and prior_caller not in caller_system_parts:
+                caller_system_parts.append(prior_caller)
+            continue
+        if role == "system" and isinstance(content, str):
+            stripped = content.strip()
+            if stripped and stripped not in caller_system_parts:
+                caller_system_parts.append(stripped)
+            continue
+        out.append(message)
+    caller_system = "\n\n".join(caller_system_parts)
     if chart:
-        at = 1 if out and out[0].get("role") == "system" else 0
         rec_msg = stages.records_message(chart, gathered)
         rec_content = rec_msg["content"]
         turn_chart = getattr(rec_content, "turn_chart", "")
-        full_content = rec_content + ("\n\n" + requester if requester else "")
+        full_content = (
+            (caller_system + "\n\n" if caller_system else "")
+            + str(rec_content)
+            + ("\n\n" + requester if requester else "")
+        )
         out.insert(
-            at,
+            0,
             {
-                "role": "user",
-                "content": stages._with_turn_chart_attr(full_content, turn_chart, turn_gathered),
+                "role": "system",
+                "content": stages._with_turn_chart_attr(
+                    full_content,
+                    turn_chart,
+                    turn_gathered,
+                    caller_system=caller_system,
+                    is_records_prefix=True,
+                ),
             },
         )
+    elif caller_system:
+        out.insert(0, {"role": "system", "content": caller_system})
     return out
 
 
@@ -642,10 +661,11 @@ async def _count_answer_input(
     actual_messages = _replace_chart_message(
         base_messages, chart, requester_line(request.context), state.gathered, state.turn_gathered
     )
-    user = stages.with_gathered(
-        _prompt(request.profile, prompt_role, default_prompt), state.gathered, actual_messages
+    actual_messages = stages._answer_messages(
+        actual_messages,
+        _prompt(request.profile, prompt_role, default_prompt),
+        state.gathered,
     )
-    actual_messages.append({"role": "user", "content": user})
     count_chat = getattr(counter, "count_chat", None)
     if callable(count_chat):
         payload: Dict[str, Any] = {"messages": actual_messages}
@@ -1192,7 +1212,8 @@ async def _prepare_context(request: ExecutionRequest, state: _State) -> None:
     # record omitted from the reduced prose chart. Selected chart lines retain these indices.
     state.mappings = state.ledger.mappings()
     if (
-        request.patient
+        state.chart
+        or request.patient
         or state.view.mode == "selected"
         or state.ledger.source_names != ("inline",)
     ):

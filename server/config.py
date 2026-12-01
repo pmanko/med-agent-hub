@@ -17,16 +17,29 @@ load_dotenv(dotenv_path=os.getenv("UVICORN_ENV_FILE", ".env"))
 class LLMConfig:
     """OpenAI-compatible backend used by hub stages."""
 
-    base_url: str = os.getenv("LLM_BASE_URL", "http://localhost:8077")
-    provider: str = os.getenv("LLM_PROVIDER", "openai-compatible")
-    api_key: str = os.getenv("LLM_API_KEY", "")
+    base_url: str = (
+        os.getenv("LLM_BASE_URL")
+        or os.getenv("MED_AGENT_LLM_BASE_URL")
+        or "http://localhost:8077"
+    )
+    provider: str = (
+        os.getenv("LLM_PROVIDER")
+        or os.getenv("MED_AGENT_LLM_PROVIDER")
+        or "openai-compatible"
+    )
+    api_key: str = os.getenv("LLM_API_KEY") or os.getenv("MED_AGENT_LLM_API_KEY", "")
     openrouter_base_url: str = os.getenv(
         "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
     )
-    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY") or os.getenv(
+        "MED_AGENT_OPENROUTER_API_KEY", ""
+    )
     tokenizer_mode: str = os.getenv("LLM_TOKENIZER_MODE", "router")
-    model_map_raw: str = os.getenv("LLM_MODEL_MAP", "")
+    model_map_raw: str = os.getenv("LLM_MODEL_MAP") or os.getenv(
+        "MED_AGENT_LLM_MODEL_MAP", ""
+    )
     hub_api_key: str = os.getenv("HUB_API_KEY", "")
+    ollama_num_ctx: int = int(os.getenv("LLM_OLLAMA_NUM_CTX", "0") or "0")
     temperature: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
     max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2000"))
     request_timeout_seconds: float = float(
@@ -43,6 +56,9 @@ class LLMConfig:
             "openrouter",
             "openai",
             "remote",
+            "litellm",
+            "ollama",
+            "vllm",
         }
 
     @property
@@ -62,7 +78,12 @@ class LLMConfig:
             return True
         if mode == "auto":
             return self.is_remote_openai
-        return self.is_openrouter
+        return (self.provider or "").strip().lower() in {
+            "openrouter",
+            "litellm",
+            "ollama",
+            "vllm",
+        }
 
 
 @dataclass(frozen=True)

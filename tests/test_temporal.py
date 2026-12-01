@@ -716,10 +716,16 @@ def test_render_temporal_facts_default_profile_is_the_uncompacted_sidecar_verbat
 
 def test_render_temporal_facts_compact_profile_is_explicit_opt_in():
     facts = temporal.build_temporal_facts(_CHART, "2006-05-18")
+    full_rendered = temporal.render_temporal_facts(facts, profile="full")
     rendered = temporal.render_temporal_facts(facts, profile="compact")
     payload = _rendered_json_payload(rendered)
     assert payload == temporal.compact_temporal_facts_for_prompt(facts)
     assert "classes" not in payload["clinical_dates"][0]
+    assert payload["reference_date"] == "2006-05-18"
+    assert "windows" in payload and "past_6_months" in payload["windows"]
+    assert all("iso" in row and "date_id" not in row for row in payload["date_ledger"])
+    assert any(s["concept"] == "Weight" and "points" in s for s in payload["numeric_series"])
+    assert len(rendered) < len(full_rendered)
     assert payload != facts
 
 

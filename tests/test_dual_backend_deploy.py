@@ -162,3 +162,50 @@ def test_model_provisioner_falls_back_to_bundled_manifest(monkeypatch, tmp_path)
         "gemma-e4b",
         "gemma-e2b",
     ]
+
+
+def test_openrouter_open_weight_presets_resolve_to_live_openrouter_slugs():
+    expected = {
+        "gemma-26b": "google/gemma-4-26b-a4b-it",
+        "gemma-4-26b": "google/gemma-4-26b-a4b-it",
+        "gemma-31b": "google/gemma-4-31b-it",
+        "gemma-4-31b": "google/gemma-4-31b-it",
+        "qwen3.5-9b": "qwen/qwen3.5-9b",
+        "qwen-3.5-9b": "qwen/qwen3.5-9b",
+        "qwen3-14b": "qwen/qwen3-14b",
+        "qwen3.6-35b": "qwen/qwen3.6-35b-a3b",
+    }
+    for alias, slug in expected.items():
+        assert levels_loader.resolve_openrouter_model(alias) == slug
+        assert (
+            levels_loader.resolve_backend_model(alias, provider="openrouter") == slug
+        )
+
+
+def test_router_token_counter_falls_back_cleanly_on_openai_only_litellm_v1_backend():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(404, json={"detail": "Not Found"}, request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        counter = context_sources.RouterTokenCounter(
+            base_url="https://litellm.example/v1",
+            client=client,
+        )
+        n1 = asyncio.run(counter.count("ollama/gemma4:12b", "Weight: 74 kg on 2025-10-13"))
+        n2 = asyncio.run(
+            counter.count_chat(
+                "ollama/gemma4:12b",
+                {"messages": [{"role": "system", "content": "Chart"}, {"role": "user", "content": "Q1"}]},
+            )
+        )
+        assert n1 > 0
+        assert n2 > 0
+        # /v1 was stripped cleanly rather than producing /v1/tokenize, and 404 cached local fallback
+        assert calls == ["https://litellm.example/tokenize"]
+        assert counter.stats()["chat_count_mode"] == "local_fallback"
+    finally:
+        asyncio.run(client.aclose())

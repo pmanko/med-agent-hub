@@ -96,7 +96,11 @@ def test_product_profiles_temporal_cannot_weaken_enforce():
     assert profile.context_window > profile.reserved_output_tokens > 0
     assert profile.exact_tokenizer is True
     assert profile.policies["temporal_gate"] == "enforce"
-    assert profile.policies["temporal_render"] == "full"
+    assert profile.policies["temporal_render"] == "compact"
+    explicit_full = compile_execution_spec(
+        "gemma-e4b", {"mode": "verified", "checks": {"temporal_render": "full"}}
+    )
+    assert explicit_full.policies["temporal_render"] == "full"
     assert resolve_temporal_policy(
         profile, {"temporal": False, "temporal_gate": "off"}
     ) == (True, "enforce")
@@ -127,7 +131,7 @@ def test_answer_path_evaluation_profiles_have_matched_exact_context(
     assert profile.policies["output"] == "bare"
     assert profile.policies["answer_contract"] == "chart_answer"
     assert profile.policies["temporal_gate"] == temporal_gate
-    assert profile.policies["temporal_render"] == "full"
+    assert profile.policies["temporal_render"] == "compact"
     assert profile.context_window == 24576
     assert profile.reserved_output_tokens == 4096
     assert profile.exact_tokenizer is True

@@ -22,6 +22,7 @@ from .prompt_loader import load_prompt
 _PATH = Path(__file__).parent / "levels.yaml"
 _PROMPTS = Path(__file__).parent / "prompts"
 _TEMPORAL_GATE_MODES = {"off", "warn", "enforce"}
+_TEMPORAL_RENDER_MODES = {"full", "compact"}
 _CLINICAL_TOPOLOGIES = {"single", "team", "leg"}
 _WORKFLOWS = {"clinical_answer", "catalyst_query"}
 _OUTPUT_MODES = {"bare", "combined", "product", "review", "indepth"}
@@ -182,7 +183,7 @@ def _dynamic_profile(profile_id: str) -> Optional[Profile]:
             prompts=prompts,
             policies={
                 "temporal_gate": gate or default_gate,
-                "temporal_render": "full",
+                "temporal_render": "compact",
                 "output": output,
                 "drug_safety": False,
                 **(
@@ -253,18 +254,26 @@ def validate_catalyst_query_profiles() -> Tuple[Profile, ...]:
 OPENROUTER_MODEL_MAP: Dict[str, str] = {
     "gemma-e2b": "google/gemma-3-4b-it",
     "gemma-e4b": "google/gemma-3-4b-it",
+    "gemma-4-e4b": "google/gemma-3-4b-it",
     "gemma-e4b-q8": "google/gemma-3-4b-it",
     "gemma-4-12b": "google/gemma-3-12b-it",
     "gemma-4-12b-q4": "google/gemma-3-12b-it",
-    "gemma-26b": "google/gemma-3-27b-it",
-    "gemma-31b": "google/gemma-3-27b-it",
+    "gemma-26b": "google/gemma-4-26b-a4b-it",
+    "gemma-26b-a4b": "google/gemma-4-26b-a4b-it",
+    "gemma-4-26b": "google/gemma-4-26b-a4b-it",
+    "gemma-4-26b-a4b": "google/gemma-4-26b-a4b-it",
+    "gemma-31b": "google/gemma-4-31b-it",
+    "gemma-4-31b": "google/gemma-4-31b-it",
     "medgemma-1.5-4b-q8": "google/gemma-3-27b-it",
     "medgemma-27b": "google/gemma-3-27b-it",
     "qwen3-4b": "qwen/qwen-2.5-72b-instruct",
-    "qwen3.5-9b": "qwen/qwen-2.5-72b-instruct",
+    "qwen3.5-9b": "qwen/qwen3.5-9b",
+    "qwen-3.5-9b": "qwen/qwen3.5-9b",
     "qwen2.5-14b": "qwen/qwen-2.5-72b-instruct",
-    "qwen3-14b": "qwen/qwen-2.5-72b-instruct",
-    "qwen3.6-35b": "qwen/qwen-2.5-72b-instruct",
+    "qwen3-14b": "qwen/qwen3-14b",
+    "qwen-3-14b": "qwen/qwen3-14b",
+    "qwen3.6-35b": "qwen/qwen3.6-35b-a3b",
+    "qwen-3.6-35b": "qwen/qwen3.6-35b-a3b",
     "llama-3.2-3b": "meta-llama/llama-3.2-3b-instruct",
     "llama-3.1-8b": "meta-llama/llama-3.3-70b-instruct",
     "hermes3-8b": "nousresearch/hermes-3-llama-3.1-8b",
@@ -740,6 +749,11 @@ def compile_profile(profile: Profile) -> Profile:
         raise ValueError(
             f"profile {profile.id!r} has invalid temporal gate {temporal_mode!r}"
         )
+    temporal_render = str(profile.policies.get("temporal_render", "compact")).lower()
+    if temporal_render not in _TEMPORAL_RENDER_MODES:
+        raise ValueError(
+            f"profile {profile.id!r} has invalid temporal render mode {temporal_render!r}"
+        )
     if profile.output_mode == "product":
         if temporal_mode != "enforce":
             raise ValueError(
@@ -965,6 +979,7 @@ _EXECUTION_ROLE_KEYS = {
 
 _EXECUTION_CHECK_KEYS = {
     "temporal",
+    "temporal_render",
     "grounding",
     "confidence",
     "drug_safety",
@@ -1201,6 +1216,12 @@ def compile_execution_spec(
         )
         prompts["indepth"] = "synthesis-indepth"
 
+    temporal_render = str(checks.get("temporal_render") or "compact").strip().lower()
+    if temporal_render not in _TEMPORAL_RENDER_MODES:
+        raise ValueError(
+            f"execution.checks.temporal_render must be one of {sorted(_TEMPORAL_RENDER_MODES)}"
+        )
+
     output_mode = str(mode_def["output"])
     if output_mode == "product":
         temporal_gate = str(checks.get("temporal") or "enforce").strip().lower()
@@ -1214,7 +1235,7 @@ def compile_execution_spec(
                 checks.get("answer_contract") or "chart_answer"
             ).strip().lower(),
             "temporal_gate": temporal_gate,
-            "temporal_render": "full",
+            "temporal_render": temporal_render,
             "drug_safety": drug_safety,
             "confidence": confidence,
         }
@@ -1235,7 +1256,7 @@ def compile_execution_spec(
                 checks.get("answer_contract") or "chart_answer"
             ).strip().lower(),
             "temporal_gate": temporal_gate,
-            "temporal_render": "full",
+            "temporal_render": temporal_render,
         }
         if "confidence" in checks:
             policies["confidence"] = str(checks["confidence"]).strip().lower()

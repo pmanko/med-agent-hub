@@ -53,6 +53,7 @@ _DEFAULT_UNKNOWN_WEIGHT_MIB = 12288
 _DISABLED_BUDGET_TOKENS = frozenset({"0", "off", "false", "disabled", "none"})
 
 _LAST_USED_BY_BASE: Dict[str, Dict[str, float]] = {}
+_NON_LLAMA_ROUTER_BASES: set[str] = set()
 
 
 def normalize_router_base_url(base_url: str) -> str:
@@ -66,6 +67,7 @@ def normalize_router_base_url(base_url: str) -> str:
 def reset_state() -> None:
     """Clear tracked per-model LRU timestamps (intended for isolated tests)."""
     _LAST_USED_BY_BASE.clear()
+    _NON_LLAMA_ROUTER_BASES.clear()
 
 
 def touch_model(
@@ -307,7 +309,7 @@ async def ensure_router_capacity(
     if budget_mib <= 0:
         return []
     root_base = normalize_router_base_url(base_url)
-    if not root_base:
+    if not root_base or root_base in _NON_LLAMA_ROUTER_BASES:
         return []
 
     models_url = f"{root_base}/v1/models"
@@ -325,6 +327,7 @@ async def ensure_router_capacity(
 
         data = payload.get("data") if isinstance(payload, Mapping) else None
         if not _is_llama_router_catalog(data):
+            _NON_LLAMA_ROUTER_BASES.add(root_base)
             return []
 
         by_id: Dict[str, Mapping[str, Any]] = {
