@@ -322,6 +322,62 @@ def test_query_sliced_oversized_chart_keeps_invariant_safety_prefix_and_defers_o
     assert "KnowledgeReference" in turn_chart
 
 
+def test_anaphoric_followup_retains_kb_reference_without_mutating_system_prefix():
+    mappings = [
+        {
+            "resourceType": "Observation",
+            "resourceUuid": "obs-sbp",
+            "date": "2026-01-26",
+            "text": "(2026-01-26) Systolic blood pressure: 110 mmHg",
+        },
+        {
+            "resourceType": "Observation",
+            "resourceUuid": "obs-dbp",
+            "date": "2026-01-26",
+            "text": "(2026-01-26) Diastolic blood pressure: 60 mmHg",
+        },
+    ]
+    chart = "".join(f"[{i}] {m['text']}\n" for i, m in enumerate(mappings, start=1))
+    registry = patient_source_registry(chart, mappings)
+    profile = compile_execution_spec("gemma-4-12b", {"mode": "quick"})
+
+    state_t1 = engine._State(
+        messages=[{"role": "user", "content": "What was her most recent blood pressure?"}]
+    )
+    req_t1 = engine.ExecutionRequest(
+        profile=profile,
+        messages=state_t1.messages,
+        patient="patient-bp",
+        source_registry=registry,
+        token_counter=ExactWordCounter(),
+    )
+    asyncio.run(engine._prepare_context(req_t1, state_t1))
+
+    state_t2 = engine._State(
+        messages=[
+            {"role": "user", "content": "What was her most recent blood pressure?"},
+            {
+                "role": "assistant",
+                "content": "Her most recent blood pressure was 110/60 mmHg [1][2].",
+            },
+            {"role": "user", "content": "Is that within a normal range?"},
+        ]
+    )
+    req_t2 = engine.ExecutionRequest(
+        profile=profile,
+        messages=state_t2.messages,
+        patient="patient-bp",
+        source_registry=registry,
+        token_counter=ExactWordCounter(),
+    )
+    asyncio.run(engine._prepare_context(req_t2, state_t2))
+
+    assert str(state_t1.messages[0]["content"]) == str(state_t2.messages[0]["content"])
+    ans_t2 = stages._answer_messages(state_t2.messages, "Answer instruction.", state_t2.gathered)
+    assert [m["role"] for m in ans_t2] == ["system", "user", "assistant", "user"]
+    assert "140 mmHg" in ans_t2[-1]["content"]
+
+
 def test_select_answer_context_reserves_multi_turn_headroom_for_large_temporal_prefix():
     from dataclasses import replace
     from server.context_sources import ContextBudget, EvidenceLedger, EvidenceRecord

@@ -209,3 +209,44 @@ def test_router_token_counter_falls_back_cleanly_on_openai_only_litellm_v1_backe
         assert counter.stats()["chat_count_mode"] == "local_fallback"
     finally:
         asyncio.run(client.aclose())
+
+
+def test_ollama_upstream_model_sets_reasoning_effort_none_and_omits_llama_penalties(
+    monkeypatch,
+):
+    cfg = config.LLMConfig(
+        base_url="https://litellm.example/v1",
+        provider="openai-compatible",
+        api_key="test-key",
+        tokenizer_mode="local",
+        model_map_raw="gemma-4-12b=ollama/gemma4:12b",
+    )
+    _set_llm_config(monkeypatch, cfg)
+    captured = {}
+
+    class FakeClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            captured["json"] = json
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": '{"answer":"ok"}'}}
+                    ]
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    asyncio.run(
+        team._chat(
+            FakeClient(),
+            "gemma-4-12b",
+            [{"role": "system", "content": "Chart"}, {"role": "user", "content": "Q1"}],
+            repeat_penalty=1.15,
+            dry_multiplier=0.8,
+        )
+    )
+    assert captured["json"]["model"] == "ollama/gemma4:12b"
+    assert captured["json"]["reasoning_effort"] == "none"
+    assert "repeat_penalty" not in captured["json"]
+    assert "dry_multiplier" not in captured["json"]

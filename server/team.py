@@ -1793,17 +1793,24 @@ async def _prepare_chat_payload(
     is_ollama_target = str(upstream_model or "").startswith("ollama/") or (
         (llm_config.provider or "").strip().lower() == "ollama"
     )
+    is_litellm_or_ollama = is_ollama_target or (
+        (llm_config.provider or "").strip().lower() in {"ollama", "litellm"}
+    )
     if not is_remote and not is_ollama_target:
         if repeat_penalty is not None:
             payload["repeat_penalty"] = repeat_penalty
         if dry_multiplier is not None:
             payload["dry_multiplier"] = dry_multiplier
     ollama_num_ctx = int(getattr(llm_config, "ollama_num_ctx", 0) or 0)
-    if ollama_num_ctx > 0 and (
-        is_ollama_target
-        or (llm_config.provider or "").strip().lower() in {"ollama", "litellm"}
-    ):
+    if ollama_num_ctx > 0 and is_litellm_or_ollama:
         payload["num_ctx"] = ollama_num_ctx
+    reasoning_effort = str(getattr(llm_config, "reasoning_effort", "none") or "").strip().lower()
+    if (
+        is_litellm_or_ollama
+        and reasoning_effort
+        and reasoning_effort not in {"auto", "default"}
+    ):
+        payload["reasoning_effort"] = reasoning_effort
 
     budget = _CHAT_BUDGET.get()
     if budget is not None:
@@ -3383,14 +3390,20 @@ def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
     supp_entries = [e for e in entries if e[2]]
     patient_indices = [e[0] for e in patient_entries]
     is_contiguous_from_one = patient_indices == list(range(1, len(patient_entries) + 1))
+    has_invariant_patient = any(e[3] for e in patient_entries)
+    if len(patient_entries) < 2 and not has_invariant_patient:
+        return chart, ""
     explicit_complete = getattr(chart, "patient_complete", None)
     patient_complete = (
         bool(explicit_complete)
         if explicit_complete is not None
         else is_contiguous_from_one
     )
+    needs_patient_split = (not patient_complete) and (
+        has_invariant_patient or len(patient_entries) > 8
+    )
 
-    if patient_complete:
+    if not needs_patient_split:
         if not supp_entries:
             return chart, ""
         prefix_entries = patient_entries

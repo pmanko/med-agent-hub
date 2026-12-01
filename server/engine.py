@@ -686,6 +686,22 @@ async def _count_answer_input(
 _MULTI_TURN_HEADROOM_TOKENS = 1536
 
 
+def _selection_query_text(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Include immediate prior assistant context so anaphoric follow-ups retain matching KB references."""
+    latest = stages._latest_user_text(list(messages))
+    prior_assistant = next(
+        (
+            str(m.get("content") or "").strip()
+            for m in reversed(messages)
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip()
+        ),
+        "",
+    )
+    if not prior_assistant:
+        return latest
+    return f"{latest}\n{prior_assistant[:600]}".strip()
+
+
 async def _select_answer_context(
     request: ExecutionRequest,
     state: _State,
@@ -697,6 +713,11 @@ async def _select_answer_context(
             source="llama-router",
         )
     selector = request.context_selector or select_context
+    query_text = (
+        _selection_query_text(state.messages)
+        if request.context_selector is None
+        else stages._latest_user_text(state.messages)
+    )
     selection_budget = state.context_budget
     if (
         len(state.gathered) >= 16000
@@ -711,7 +732,7 @@ async def _select_answer_context(
     try:
         view = await selector(
             state.ledger,
-            question=stages._latest_user_text(state.messages),
+            question=query_text,
             model=request.profile.models["answer"],
             budget=selection_budget,
             counter=state.token_counter,
@@ -722,7 +743,7 @@ async def _select_answer_context(
             raise
         view = await selector(
             state.ledger,
-            question=stages._latest_user_text(state.messages),
+            question=query_text,
             model=request.profile.models["answer"],
             budget=state.context_budget,
             counter=state.token_counter,

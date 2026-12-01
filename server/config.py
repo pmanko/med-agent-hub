@@ -40,6 +40,7 @@ class LLMConfig:
     )
     hub_api_key: str = os.getenv("HUB_API_KEY", "")
     ollama_num_ctx: int = int(os.getenv("LLM_OLLAMA_NUM_CTX", "0") or "0")
+    reasoning_effort: str = os.getenv("LLM_REASONING_EFFORT", "none")
     temperature: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
     max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2000"))
     request_timeout_seconds: float = float(

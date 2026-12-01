@@ -934,6 +934,7 @@ class RouterTokenCounter:
         api_key: Optional[str] = None,
         *,
         timeout: Optional[float] = None,
+        client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self.base_url = (base_url or llm_config.base_url).rstrip("/")
         self.api_key = api_key if api_key is not None else llm_config.api_key
@@ -944,7 +945,7 @@ class RouterTokenCounter:
             except ValueError:
                 timeout = 120.0
         self.timeout = timeout
-        self._client: Optional[httpx.AsyncClient] = None
+        self._client: Optional[httpx.AsyncClient] = client
         self._chat_counts: OrderedDict[str, int] = OrderedDict()
         self._http_requests = 0
         self._chat_cache_hits = 0
