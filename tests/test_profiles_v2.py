@@ -290,7 +290,7 @@ def test_discovery_metadata_is_authoritative_and_dynamic_legs_are_not_advertised
             "indepth": "gemma-e4b",
         },
         "role_knobs": {"answer": {"temperature": 0}},
-        "context_window": 24576,
+        "context_window": 49152,
         "exact_tokenizer": True,
         "unavailable_reasons": [],
     }

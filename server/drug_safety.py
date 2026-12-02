@@ -981,7 +981,7 @@ _DURATION_TEXT_RE = re.compile(
 
 
 def _finite_duration_expired(
-    meta: Mapping[str, Any],
+    meta: Dict[str, Any],
     order_date: Optional[str],
     text: Optional[str],
     reference_date: Optional[str],

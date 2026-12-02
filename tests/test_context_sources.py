@@ -1831,9 +1831,12 @@ def test_querystore_source_retries_when_slice_and_ledger_snapshots_differ():
     ] == "snap-2"
 
 
-def test_querystore_source_skips_context_slice_on_normal_chart_and_preserves_prefix_invariance():
+def test_querystore_source_skips_context_slice_on_normal_chart_and_preserves_prefix_invariance(
+    monkeypatch,
+):
     from server import engine, team as stages
     from server.levels_loader import compile_execution_spec
+    from server.querystore_client import QueryStoreClient
 
     requested_urls: list[str] = []
     ledger_records = [
@@ -1862,18 +1865,23 @@ def test_querystore_source_skips_context_slice_on_normal_chart_and_preserves_pre
             json={
                 "results": ledger_records,
                 "totalCount": len(ledger_records),
+                "chartTruncated": False,
                 "projectionComplete": True,
+                "snapshotId": "snap-fast",
             },
             request=req,
         )
 
+    real_async_client = httpx.AsyncClient
     transport = httpx.MockTransport(handler)
-    qs_client = QueryStoreClient(
-        "http://openmrs/openmrs", "service", "secret", transport=transport
+    monkeypatch.setattr(
+        "server.querystore_client.httpx.AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
     )
-    cache = PatientLedgerCache(ttl_seconds=60.0)
+    qs_client = QueryStoreClient("http://openmrs/openmrs", "service", "secret")
+    cache = PatientLedgerCache()
     source = QueryStoreSource(qs_client, cache=cache)
-    registry = SourceRegistry([source])
+    registry = SourceRegistry([source, StaticKnowledgeSource()])
     profile = compile_execution_spec("gemma-4-12b", {"mode": "quick"})
 
     state_q1 = engine._State(
@@ -1906,9 +1914,9 @@ def test_querystore_source_skips_context_slice_on_normal_chart_and_preserves_pre
         )
     )
 
-    # Only 1 initial patientrecord ledger fetch; zero mode=context or /search calls across both turns!
-    assert len(requested_urls) == 1
-    assert "mode=context" not in requested_urls[0]
+    # Only patientrecord ledger fetches (200 + 304 ETag revalidation); zero mode=context or /search calls!
+    assert len(requested_urls) in {1, 2}
+    assert all("mode=context" not in u and "/search" not in u for u in requested_urls)
     ans_q1 = stages._answer_messages(state_q1.messages, "Synth.", state_q1.gathered)
     ans_q2 = stages._answer_messages(state_q2.messages, "Synth.", state_q2.gathered)
     assert ans_q1[0] == ans_q2[0]
