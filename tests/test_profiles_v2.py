@@ -83,7 +83,7 @@ def test_experimental_e2b_profile_changes_only_the_fast_answer_writer():
     }
     assert profile.stages == base.stages
     assert profile.policies == base.policies
-    assert profile.context_window == 24576
+    assert profile.context_window == 49152
     assert profile.reserved_output_tokens == 4096
     assert profile.exact_tokenizer is True
     assert profile.supplemental_sources == ("knowledge-base",)
@@ -132,7 +132,7 @@ def test_answer_path_evaluation_profiles_have_matched_exact_context(
     assert profile.policies["answer_contract"] == "chart_answer"
     assert profile.policies["temporal_gate"] == temporal_gate
     assert profile.policies["temporal_render"] == "compact"
-    assert profile.context_window == 24576
+    assert profile.context_window == 49152
     assert profile.reserved_output_tokens == 4096
     assert profile.exact_tokenizer is True
     assert profile.supplemental_sources == ("knowledge-base",)

@@ -24,11 +24,26 @@ def _set_llm_config(monkeypatch, cfg: config.LLMConfig) -> None:
         monkeypatch.setattr(mod, "llm_config", cfg)
 
 
-def test_default_mode_preserves_router_token_counter(monkeypatch):
-    _set_llm_config(monkeypatch, config.LLMConfig())
-    assert config.llm_config.use_local_tokenizer is False
+def test_default_mode_uses_offline_exact_tokenizer_and_router_mode_opts_in(monkeypatch):
+    monkeypatch.delenv("LLM_TOKENIZER_MODE", raising=False)
+    monkeypatch.delenv("MED_AGENT_LLM_TOKENIZER_MODE", raising=False)
+    _set_llm_config(monkeypatch, config.LLMConfig(tokenizer_mode="local"))
+    assert config.llm_config.use_local_tokenizer is True
+    assert isinstance(
+        engine._default_token_counter(), context_sources.LocalDeterministicTokenCounter
+    )
+    assert isinstance(
+        context_sources.default_token_counter(),
+        context_sources.LocalDeterministicTokenCounter,
+    )
+
+    router_cfg = config.LLMConfig(tokenizer_mode="router", provider="openai-compatible")
+    _set_llm_config(monkeypatch, router_cfg)
+    assert router_cfg.use_local_tokenizer is False
     assert isinstance(engine._default_token_counter(), context_sources.RouterTokenCounter)
-    assert isinstance(context_sources.default_token_counter(), context_sources.RouterTokenCounter)
+    assert isinstance(
+        context_sources.default_token_counter(), context_sources.RouterTokenCounter
+    )
 
 
 def test_openrouter_mode_models_endpoint_and_local_tokenizer(monkeypatch):
@@ -248,5 +263,49 @@ def test_ollama_upstream_model_sets_reasoning_effort_none_and_omits_llama_penalt
     )
     assert captured["json"]["model"] == "ollama/gemma4:12b"
     assert captured["json"]["reasoning_effort"] == "none"
+    assert captured["json"]["num_ctx"] == 65536
     assert "repeat_penalty" not in captured["json"]
     assert "dry_multiplier" not in captured["json"]
+
+
+def test_offline_gemma4_tokenizer_prevents_punctuation_inflation_on_large_charts():
+    # Simulates a 490-record multi-program HIV chart (like Godwil Kogo, ~36k chars)
+    lines = [
+        f"[{i}] (2021-02-21) Drug order: Tenofovir/lamivudine/dolutegravir (TLD) 300/300/50 mg tablet. Dose: 1 Tablet Oral Once daily. Quantity: 30 Tablet. Action: NEW"
+        if i % 15 == 0
+        else f"[{i}] (2024-03-{(i % 28) + 1:02d}) Finding — HIV viral load: Not detected (LDL < 50 copies/mL)"
+        for i in range(1, 491)
+    ]
+    chart_text = "\n".join(lines) + "\n"
+    counter = context_sources.LocalDeterministicTokenCounter()
+    exact_tokens = asyncio.run(counter.count("gemma-4-12b", chart_text))
+    # Old regex chunker inflated 36k-45k char charts past 28k-32k tokens; exact Gemma 4 is ~15k-20k
+    assert 10000 <= exact_tokens <= 22000
+
+    records = tuple(
+        context_sources.EvidenceRecord(
+            stable_id=f"godwil:{i}",
+            source="querystore",
+            source_priority=50,
+            resource_type="Observation",
+            resource_uuid=f"uuid-{i}",
+            date="2024-03-15",
+            text=lines[i - 1].split("] ", 1)[1],
+        )
+        for i in range(1, 491)
+    )
+    ledger = context_sources.EvidenceLedger(records, original_text=chart_text)
+    budget = context_sources.ContextBudget(
+        context_window=49152, reserved_output_tokens=4096
+    )
+    view = asyncio.run(
+        context_sources.select_context(
+            ledger,
+            question="What was his most recent HIV viral load result?",
+            model="gemma-4-12b",
+            budget=budget,
+            counter=counter,
+        )
+    )
+    assert view.patient_complete is True
+    assert len(view.records) == 490

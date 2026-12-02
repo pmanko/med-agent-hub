@@ -1280,7 +1280,7 @@ def compile_execution_spec(
             knobs[str(role)] = merged
 
     context_window = _positive_int(
-        spec.get("context_window"), field_name="context_window", default=24576
+        spec.get("context_window"), field_name="context_window", default=49152
     )
     reserved_output_tokens = _positive_int(
         spec.get("reserved_output_tokens"),

@@ -34,12 +34,20 @@ class LLMConfig:
     openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY") or os.getenv(
         "MED_AGENT_OPENROUTER_API_KEY", ""
     )
-    tokenizer_mode: str = os.getenv("LLM_TOKENIZER_MODE", "router")
+    tokenizer_mode: str = (
+        os.getenv("LLM_TOKENIZER_MODE")
+        or os.getenv("MED_AGENT_LLM_TOKENIZER_MODE")
+        or "local"
+    )
     model_map_raw: str = os.getenv("LLM_MODEL_MAP") or os.getenv(
         "MED_AGENT_LLM_MODEL_MAP", ""
     )
     hub_api_key: str = os.getenv("HUB_API_KEY", "")
-    ollama_num_ctx: int = int(os.getenv("LLM_OLLAMA_NUM_CTX", "0") or "0")
+    ollama_num_ctx: int = int(
+        os.getenv("LLM_OLLAMA_NUM_CTX")
+        or os.getenv("MED_AGENT_OLLAMA_NUM_CTX")
+        or "65536"
+    )
     reasoning_effort: str = os.getenv("LLM_REASONING_EFFORT", "none")
     temperature: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
     max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2000"))
@@ -74,11 +82,11 @@ class LLMConfig:
 
     @property
     def use_local_tokenizer(self) -> bool:
-        mode = (self.tokenizer_mode or "router").strip().lower()
-        if mode == "local":
+        mode = (self.tokenizer_mode or "local").strip().lower()
+        if mode in {"local", "exact"}:
             return True
         if mode == "auto":
-            return self.is_remote_openai
+            return True
         return (self.provider or "").strip().lower() in {
             "openrouter",
             "litellm",
@@ -137,13 +145,14 @@ def resolve_hub_build_revision() -> str:
 
 
 def validate_config() -> None:
-    if (llm_config.tokenizer_mode or "router").strip().lower() not in {
+    if (llm_config.tokenizer_mode or "local").strip().lower() not in {
         "router",
         "local",
+        "exact",
         "auto",
     }:
         raise ValueError(
-            "LLM_TOKENIZER_MODE must be one of 'router', 'local', or 'auto'."
+            "LLM_TOKENIZER_MODE must be one of 'router', 'local', 'exact', or 'auto'."
         )
     if llm_config.is_openrouter:
         if not (llm_config.openrouter_base_url or "").strip():

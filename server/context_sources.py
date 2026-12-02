@@ -24,7 +24,7 @@ from typing import (
 
 import httpx
 
-from . import kb, model_provisioner, terminology
+from . import kb, model_provisioner, terminology, tokenizers_registry
 from .chart_serializer import render_chart
 from .config import llm_config, querystore_config
 from .levels_loader import resolve_backend_model
@@ -583,16 +583,37 @@ class StaticKnowledgeSource:
         return EvidenceLedger(tuple(records))
 
 
+_DEFAULT_QUERYSTORE_SLICE_OVERFLOW_CHARS = 120_000
+
+
 class QueryStoreSource:
     name = "querystore"
     priority = 50
     supports_patient = True
 
     def __init__(
-        self, client: QueryStoreClient, *, cache: Optional[PatientLedgerCache] = None
+        self,
+        client: QueryStoreClient,
+        *,
+        cache: Optional[PatientLedgerCache] = None,
+        slice_overflow_chars: Optional[int] = None,
     ) -> None:
         self.client = client
         self.cache = cache if cache is not None else default_patient_ledger_cache()
+        self.slice_overflow_chars = slice_overflow_chars
+
+    def _effective_slice_overflow_chars(self) -> int:
+        if self.slice_overflow_chars is not None:
+            return max(0, int(self.slice_overflow_chars))
+        raw_env = (os.getenv("QUERYSTORE_SLICE_OVERFLOW_CHARS") or "").strip()
+        if raw_env:
+            try:
+                return max(0, int(raw_env))
+            except ValueError:
+                pass
+        if isinstance(self.client, QueryStoreClient):
+            return _DEFAULT_QUERYSTORE_SLICE_OVERFLOW_CHARS
+        return 0
 
     async def fetch(self, request: ContextRequest) -> EvidenceLedger:
         if not request.patient:
@@ -617,35 +638,47 @@ class QueryStoreSource:
                 f"Querystore could not retrieve patient {request.patient!r}: {exc}",
                 source=self.name,
             ) from exc
-        for attempt in range(2):
-            try:
-                slice_tiers, slice_ranks, slice_metadata = await self._slice_selection(
-                    request, expected_snapshot_id=cached_ledger.snapshot_id
-                )
-                break
-            except InconsistentSnapshotError:
-                if attempt:
-                    raise ContextSourceError(
-                        "context_source_failed",
-                        "Querystore changed the patient chart while selecting context.",
-                        source=self.name,
-                    )
-                cached_ledger = await self.cache.get_ledger(
-                    cache_key,
-                    lambda if_none_match: self.client.fetch_patient_ledger(
-                        request.patient, if_none_match=if_none_match
-                    ),
-                )
         raw_records = list(cached_ledger.records)
-        # A current QueryStore slice already ran the question-aware ranked selection. Reuse its
-        # similarity order instead of issuing the same embedding/index query a second time. The
-        # separate ranked endpoint remains a compatibility fallback for older deployments.
-        rank_by_identity = (
-            slice_ranks
-            if slice_metadata.get("similarity_ranks_complete") is True
-            else await self._ranked_candidate_identities(request, raw_records)
-        )
         chart, mappings = render_chart(raw_records)
+        overflow_chars = self._effective_slice_overflow_chars()
+        if (
+            overflow_chars > 0
+            and cached_ledger.projection_complete
+            and len(chart) <= overflow_chars
+        ):
+            slice_tiers: dict[tuple[Optional[str], Optional[str]], str] = {}
+            rank_by_identity: dict[tuple[Optional[str], Optional[str]], int] = {}
+            slice_metadata: dict[str, Any] = {}
+        else:
+            for attempt in range(2):
+                try:
+                    slice_tiers, slice_ranks, slice_metadata = await self._slice_selection(
+                        request, expected_snapshot_id=cached_ledger.snapshot_id
+                    )
+                    break
+                except InconsistentSnapshotError:
+                    if attempt:
+                        raise ContextSourceError(
+                            "context_source_failed",
+                            "Querystore changed the patient chart while selecting context.",
+                            source=self.name,
+                        )
+                    cached_ledger = await self.cache.get_ledger(
+                        cache_key,
+                        lambda if_none_match: self.client.fetch_patient_ledger(
+                            request.patient, if_none_match=if_none_match
+                        ),
+                    )
+                    raw_records = list(cached_ledger.records)
+                    chart, mappings = render_chart(raw_records)
+            # A current QueryStore slice already ran the question-aware ranked selection. Reuse its
+            # similarity order instead of issuing the same embedding/index query a second time. The
+            # separate ranked endpoint remains a compatibility fallback for older deployments.
+            rank_by_identity = (
+                slice_ranks
+                if slice_metadata.get("similarity_ranks_complete") is True
+                else await self._ranked_candidate_identities(request, raw_records)
+            )
         records: list[EvidenceRecord] = []
         raw_by_key = {
             (record.get("resourceType"), record.get("resourceUuid")): record
@@ -1298,27 +1331,38 @@ class RouterTokenCounter:
 
 
 class LocalDeterministicTokenCounter:
-    """Offline deterministic token counter for remote OpenAI/OpenRouter endpoints.
+    """Offline exact token counter (bundled Gemma 4 SentencePiece + OpenAI tiktoken).
 
-    Uses conservative UTF-8 subword chunking (splitting long tokens every 4 bytes)
-    so context selection and prompt-budget enforcement stay deterministic even when
-    the upstream endpoint does not expose llama.cpp's ``/tokenize`` API.
+    Zero HTTP calls are made at runtime: Gemma/MedGemma models use the bundled
+    Gemma 4 SentencePiece tokenizer asset, and OpenAI/BPE families use pre-cached
+    tiktoken encodings so ``mac-hub``, ``gpu-hub``, and ``api-hub`` count identical
+    exact prompt tokens in ``<1 ms``.
     """
 
-    _CHUNK_RE = re.compile(r"\s+|\w+|[^\w\s]", re.UNICODE)
+    _CHAT_COUNT_CACHE_SIZE = 32
 
     def __init__(self) -> None:
         self._chat_counts_performed = 0
+        self._chat_cache_hits = 0
+        self._chat_counts: OrderedDict[str, int] = OrderedDict()
+
+    @staticmethod
+    def _family_for_model(model: str = "") -> str:
+        resolved = resolve_backend_model(
+            model,
+            provider=llm_config.provider,
+            model_map_raw=llm_config.model_map_raw,
+        )
+        return tokenizers_registry.infer_tokenizer_family(resolved or model)
 
     @classmethod
-    def _estimate_tokens(cls, text: str) -> int:
+    def _estimate_tokens(cls, text: str, model: str = "gemma-4-12b") -> int:
         if not text:
             return 0
-        count = 0
-        for piece in cls._CHUNK_RE.findall(text):
-            utf8_len = len(piece.encode("utf-8"))
-            count += max(1, (utf8_len + 3) // 4)
-        return count
+        counter = tokenizers_registry.get_exact_token_counter(
+            cls._family_for_model(model)
+        )
+        return counter(text)
 
     async def aclose(self) -> None:
         return None
@@ -1327,41 +1371,42 @@ class LocalDeterministicTokenCounter:
         return {
             "http_requests": 0,
             "chat_counts_performed": self._chat_counts_performed,
-            "chat_cache_hits": 0,
+            "chat_cache_hits": self._chat_cache_hits,
             "chat_count_mode": "local_deterministic",
-            "cached_prompt_counts": 0,
+            "cached_prompt_counts": len(self._chat_counts),
         }
 
     async def count(self, model: str, text: str) -> int:
-        del model
-        return self._estimate_tokens(text)
+        return self._estimate_tokens(text, model)
 
     async def count_records(self, model: str, texts: Sequence[str]) -> Tuple[int, ...]:
-        del model
-        return tuple(self._estimate_tokens(text) for text in texts)
+        if not texts:
+            return ()
+        counter = tokenizers_registry.get_exact_token_counter(
+            self._family_for_model(model)
+        )
+        return tuple(counter(text) for text in texts)
 
     async def count_chat(self, model: str, payload: Mapping[str, Any]) -> int:
-        del model
+        family = self._family_for_model(model)
+        cache_key = RouterTokenCounter._chat_count_key(family, payload)
+        cached = self._chat_counts.get(cache_key)
+        if cached is not None:
+            self._chat_cache_hits += 1
+            self._chat_counts.move_to_end(cache_key)
+            return cached
         self._chat_counts_performed += 1
-        total = 4
-        for message in payload.get("messages") or ():
-            total += 6
-            if isinstance(message, Mapping):
-                content = message.get("content")
-                if isinstance(content, str):
-                    total += self._estimate_tokens(content)
-                elif content is not None:
-                    total += self._estimate_tokens(
-                        json.dumps(content, ensure_ascii=False)
-                    )
-                if message.get("tool_calls"):
-                    total += self._estimate_tokens(
-                        json.dumps(message.get("tool_calls"), ensure_ascii=False)
-                    )
-        if payload.get("tools"):
-            total += self._estimate_tokens(
-                json.dumps(payload.get("tools"), ensure_ascii=False)
-            )
+        messages = payload.get("messages") or ()
+        tools = payload.get("tools") or None
+        total = tokenizers_registry.count_chat_messages_tokens(
+            messages,
+            tools=tools,
+            tokenizer_family=family,
+        )
+        self._chat_counts[cache_key] = total
+        self._chat_counts.move_to_end(cache_key)
+        while len(self._chat_counts) > self._CHAT_COUNT_CACHE_SIZE:
+            self._chat_counts.popitem(last=False)
         return total
 
 

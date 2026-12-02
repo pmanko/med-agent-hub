@@ -592,60 +592,173 @@ def _extract_active_conditions_and_programs(
     return out
 
 
+_ORDER_DURATION_RE = re.compile(
+    r"\bDuration:\s*(\d+(?:\.\d+)?)\s*(days?|weeks?|months?|years?)\b",
+    re.I,
+)
+_ORDER_STOPPED_DATE_RE = re.compile(
+    r"\b(?:Stopped|Ended|Expired):\s*(\d{4}-\d{2}-\d{2})\b",
+    re.I,
+)
+
+
+def compute_order_end_date(
+    order_date: Optional[str], body: str
+) -> Tuple[Optional[str], Optional[str]]:
+    """Compute ``(end_date_iso, duration_label)`` from an order line's explicit stop date or finite ``Duration:``."""
+    text = str(body or "")
+    stopped_match = _ORDER_STOPPED_DATE_RE.search(text)
+    if stopped_match:
+        return stopped_match.group(1), None
+    dur_match = _ORDER_DURATION_RE.search(text)
+    if not dur_match:
+        return None, None
+    raw_val, raw_unit = dur_match.group(1), dur_match.group(2)
+    duration_label = f"{raw_val} {raw_unit}"
+    start_dt = _parse_iso_date(str(order_date or "")[:10])
+    if start_dt is None:
+        return None, duration_label
+    try:
+        val = float(raw_val)
+    except ValueError:
+        return None, duration_label
+    if val <= 0:
+        return None, duration_label
+    unit_low = raw_unit.lower()
+    if unit_low.startswith("day"):
+        end_dt = start_dt + _dt.timedelta(days=max(1, round(val)))
+    elif unit_low.startswith("week"):
+        end_dt = start_dt + _dt.timedelta(days=max(1, round(val * 7)))
+    elif unit_low.startswith("month"):
+        end_dt = _shift_months(start_dt, max(1, round(val)))
+    elif unit_low.startswith("year"):
+        end_dt = _shift_months(start_dt, max(1, round(val * 12)))
+    else:
+        return None, duration_label
+    return end_dt.isoformat(), duration_label
+
+
+def _classify_drug_order_status(
+    order_date: Optional[str],
+    body: str,
+    reference_date: Optional[str],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Return ``(status, end_date_iso, duration_label)`` for a drug order at ``reference_date``."""
+    text = str(body or "")
+    lower = text.lower()
+    if "action: discontinue" in lower:
+        return "discontinued", str(order_date or "")[:10] or None, None
+    end_iso, duration_label = compute_order_end_date(order_date, text)
+    ref_dt = _parse_iso_date(str(reference_date or "")[:10]) if reference_date else None
+    end_dt = _parse_iso_date(end_iso) if end_iso else None
+    if "no longer in force" in lower or "order status: stopped" in lower or "order status: expired" in lower:
+        return "stopped", end_iso, duration_label
+    if _ORDER_STOPPED_DATE_RE.search(text):
+        if ref_dt is None or (end_dt is not None and end_dt <= ref_dt):
+            return "stopped", end_iso, duration_label
+    if end_dt is not None and ref_dt is not None and end_dt <= ref_dt:
+        return "completed", end_iso, duration_label
+    if end_dt is not None:
+        return "active_until_end_date", end_iso, duration_label
+    return "ongoing", None, duration_label
+
+
 def _extract_medication_order_summary(
     events: List[Dict[str, Any]],
+    reference_date: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Summarize the latest medication order date's drugs and any earlier superseded drugs."""
-    drug_events = [
-        e
-        for e in events
-        if str(e.get("cls") or "") == "Drug order"
-        and "action: discontinue" not in str(e.get("body") or "").lower()
+    """Summarize per-medication order status neutrally with finite-duration completion and zero cross-class supersession."""
+    raw_drug_events = [
+        e for e in events if str(e.get("cls") or "") == "Drug order"
     ]
-    if not drug_events:
+    if not raw_drug_events:
         return None
-    latest_date = max(str(e.get("date") or "") for e in drug_events)
-    latest_orders = [e for e in drug_events if str(e.get("date") or "") == latest_date]
 
     def _drug_label(body: str) -> str:
         name = body.split(":", 1)[1] if ":" in body else body
         return name.split(". ", 1)[0].strip(" .")
 
-    latest_names = {
-        _drug_label(str(e.get("body") or "")).lower() for e in latest_orders
-    }
-    older_superseded: List[Dict[str, Any]] = []
-    seen_older: set = set()
-    for e in drug_events:
-        if str(e.get("date") or "") == latest_date:
+    discontinued_dates: Dict[str, str] = {}
+    new_drug_events: List[Dict[str, Any]] = []
+    for e in raw_drug_events:
+        body = str(e.get("body") or "")
+        label = _drug_label(body)
+        norm = label.lower()
+        if not norm:
             continue
+        if "action: discontinue" in body.lower():
+            d_str = str(e.get("date") or "")
+            if d_str and d_str > discontinued_dates.get(norm, ""):
+                discontinued_dates[norm] = d_str
+            continue
+        new_drug_events.append(e)
+
+    if not new_drug_events:
+        return None
+
+    ordered = sorted(
+        new_drug_events,
+        key=lambda e: (str(e.get("date") or ""), -(int(e.get("index") or 0))),
+        reverse=True,
+    )
+    by_drug: Dict[str, List[Dict[str, Any]]] = {}
+    for e in ordered:
         label = _drug_label(str(e.get("body") or ""))
         norm = label.lower()
-        if not norm or norm in latest_names or norm in seen_older:
-            continue
-        seen_older.add(norm)
-        older_superseded.append(
-            {
-                "index": e.get("index"),
-                "date": e.get("date"),
-                "drug": label,
-            }
+        if norm:
+            by_drug.setdefault(norm, []).append(e)
+
+    active_orders: List[Dict[str, Any]] = []
+    ended_orders: List[Dict[str, Any]] = []
+    ref_iso = str(reference_date or "")[:10]
+
+    for norm, group in by_drug.items():
+        latest = group[0]
+        body = str(latest.get("body") or "")
+        order_date = str(latest.get("date") or "")
+        label = _drug_label(body)
+        status, end_iso, duration_label = _classify_drug_order_status(
+            order_date, body, reference_date
         )
+        disc_date = discontinued_dates.get(norm)
+        if (
+            disc_date
+            and disc_date >= order_date
+            and (not ref_iso or disc_date <= ref_iso)
+        ):
+            status = "discontinued"
+            end_iso = disc_date
+
+        item: Dict[str, Any] = {
+            "index": latest.get("index"),
+            "date": order_date,
+            "drug": label,
+            "status": status,
+        }
+        if duration_label:
+            item["duration"] = duration_label
+        if end_iso:
+            item["end_date"] = end_iso
+
+        if status in {"completed", "stopped", "discontinued"}:
+            prior_dates = [
+                str(prev.get("date") or "")
+                for prev in group[1:]
+                if prev.get("date") and str(prev.get("date")) != order_date
+            ]
+            if prior_dates:
+                item["prior_order_dates"] = list(dict.fromkeys(prior_dates))[:6]
+            ended_orders.append(item)
+        else:
+            active_orders.append(item)
+
+    latest_date = max(str(e.get("date") or "") for e in new_drug_events)
     summary: Dict[str, Any] = {
-        "date": latest_date,
-        "indices": [
-            e.get("index") for e in latest_orders if e.get("index") is not None
-        ],
-        "orders": [
-            {
-                "index": e.get("index"),
-                "drug": _drug_label(str(e.get("body") or "")),
-            }
-            for e in latest_orders
-        ],
+        "latest_order_date": latest_date,
+        "active_or_ongoing_orders": active_orders,
     }
-    if older_superseded:
-        summary["older_superseded_orders"] = older_superseded
+    if ended_orders:
+        summary["completed_or_ended_orders"] = ended_orders[:12]
     return summary
 
 
@@ -891,7 +1004,9 @@ def build_temporal_facts(
         "active_conditions_and_programs": _extract_active_conditions_and_programs(
             events
         ),
-        "latest_medication_orders": _extract_medication_order_summary(events),
+        "latest_medication_orders": _extract_medication_order_summary(
+            events, reference_date
+        ),
         "clinical_dates": [
             _summarize_events(events, d, include_summaries=False)
             for d in clinical_dates
@@ -1025,14 +1140,30 @@ def compact_temporal_facts_for_prompt(facts: Dict[str, Any]) -> Dict[str, Any]:
             and d.get("date")
             and w6_start <= str(d.get("date")) <= str(reference_date)
         ]
-        w6_orders = [
-            f"{r.get('date')}: {str(r.get('body') or '').split('. ', 1)[0].strip()} [{r.get('index')}]"
-            for r in (facts.get("records") or [])
-            if isinstance(r, Mapping)
-            and r.get("date")
-            and w6_start <= str(r.get("date")) <= str(reference_date)
-            and str(r.get("cls") or "").strip().lower() in {"drug order", "test order"}
-        ][:20]
+        w6_orders: List[str] = []
+        for r in (facts.get("records") or []):
+            if not (
+                isinstance(r, Mapping)
+                and r.get("date")
+                and w6_start <= str(r.get("date")) <= str(reference_date)
+                and str(r.get("cls") or "").strip().lower() in {"drug order", "test order"}
+            ):
+                continue
+            r_body = str(r.get("body") or "")
+            head = r_body.split(". ", 1)[0].strip()
+            if str(r.get("cls") or "").strip().lower() == "drug order":
+                ord_status, ord_end, ord_dur = _classify_drug_order_status(
+                    str(r.get("date")), r_body, str(reference_date)
+                )
+                if ord_status == "completed" and ord_end:
+                    head += f" (Duration: {ord_dur}; completed {ord_end})"
+                elif ord_status == "active_until_end_date" and ord_end:
+                    head += f" (Duration: {ord_dur}; active until {ord_end})"
+                elif ord_status in {"stopped", "discontinued"}:
+                    head += f" ({ord_status})"
+            w6_orders.append(f"{r.get('date')}: {head} [{r.get('index')}]")
+            if len(w6_orders) >= 20:
+                break
         windows = {
             "past_6_months": {
                 "start": w6_start,
