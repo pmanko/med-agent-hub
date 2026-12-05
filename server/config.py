@@ -34,6 +34,12 @@ class LLMConfig:
     openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY") or os.getenv(
         "MED_AGENT_OPENROUTER_API_KEY", ""
     )
+    grata_base_url: str = os.getenv(
+        "GRATA_BASE_URL", "https://api.grata.ai/v1"
+    )
+    grata_api_key: str = os.getenv("GRATA_API_KEY") or os.getenv(
+        "MED_AGENT_GRATA_API_KEY", ""
+    )
     tokenizer_mode: str = (
         os.getenv("LLM_TOKENIZER_MODE")
         or os.getenv("MED_AGENT_LLM_TOKENIZER_MODE")
@@ -60,9 +66,14 @@ class LLMConfig:
         return (self.provider or "").strip().lower() == "openrouter"
 
     @property
+    def is_grata(self) -> bool:
+        return (self.provider or "").strip().lower() == "grata"
+
+    @property
     def is_remote_openai(self) -> bool:
         return (self.provider or "").strip().lower() in {
             "openrouter",
+            "grata",
             "openai",
             "remote",
             "litellm",
@@ -72,12 +83,18 @@ class LLMConfig:
 
     @property
     def effective_base_url(self) -> str:
-        return self.openrouter_base_url if self.is_openrouter else self.base_url
+        if self.is_openrouter:
+            return self.openrouter_base_url
+        if self.is_grata:
+            return self.grata_base_url
+        return self.base_url
 
     @property
     def effective_api_key(self) -> str:
         if self.is_openrouter:
             return (self.openrouter_api_key or self.api_key or "").strip()
+        if self.is_grata:
+            return (self.grata_api_key or self.api_key or "").strip()
         return (self.api_key or "").strip()
 
     @property
@@ -89,6 +106,7 @@ class LLMConfig:
             return True
         return (self.provider or "").strip().lower() in {
             "openrouter",
+            "grata",
             "litellm",
             "ollama",
             "vllm",
@@ -158,6 +176,11 @@ def validate_config() -> None:
         if not (llm_config.openrouter_base_url or "").strip():
             raise ValueError(
                 "OPENROUTER_BASE_URL must identify the OpenRouter API endpoint."
+            )
+    elif llm_config.is_grata:
+        if not (llm_config.grata_base_url or "").strip():
+            raise ValueError(
+                "GRATA_BASE_URL must identify the Grata House API endpoint."
             )
     elif not llm_config.base_url:
         raise ValueError(

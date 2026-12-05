@@ -266,6 +266,9 @@ OPENROUTER_MODEL_MAP: Dict[str, str] = {
     "gemma-4-31b": "google/gemma-4-31b-it",
     "medgemma-1.5-4b-q8": "google/gemma-3-27b-it",
     "medgemma-27b": "google/gemma-3-27b-it",
+    "medgemma-2-e4b": "google/medgemma-2-e4b-it",
+    "medgemma-2-26b": "google/medgemma-2-26b-a4b-it",
+    "medgemma-2-26b-a4b": "google/medgemma-2-26b-a4b-it",
     "qwen3-4b": "qwen/qwen-2.5-72b-instruct",
     "qwen3.5-9b": "qwen/qwen3.5-9b",
     "qwen-3.5-9b": "qwen/qwen3.5-9b",
@@ -274,6 +277,10 @@ OPENROUTER_MODEL_MAP: Dict[str, str] = {
     "qwen-3-14b": "qwen/qwen3-14b",
     "qwen3.6-35b": "qwen/qwen3.6-35b-a3b",
     "qwen-3.6-35b": "qwen/qwen3.6-35b-a3b",
+    "qwen4-35b": "qwen/qwen4-35b-a3b",
+    "qwen-4-35b": "qwen/qwen4-35b-a3b",
+    "qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
+    "qwen-4-35b-a3b": "qwen/qwen4-35b-a3b",
     "llama-3.2-3b": "meta-llama/llama-3.2-3b-instruct",
     "llama-3.1-8b": "meta-llama/llama-3.3-70b-instruct",
     "hermes3-8b": "nousresearch/hermes-3-llama-3.1-8b",
@@ -308,11 +315,26 @@ def parse_model_map(raw: str) -> Dict[str, str]:
     return mapping
 
 
+GRATA_MODEL_MAP: Dict[str, str] = {
+    "grata-house-1": "house-1.0-pro",
+    "grata-house-1-pro": "house-1.0-pro",
+    "grata-house-1-flash": "house-1.0-flash",
+    "house-1": "house-1.0-pro",
+    "house-1.0-pro": "house-1.0-pro",
+    "house-1.0-flash": "house-1.0-flash",
+}
+
+
 def resolve_openrouter_model(model_id: str) -> str:
     clean = str(model_id or "").strip()
     if "/" in clean:
         return clean
     return OPENROUTER_MODEL_MAP.get(clean, clean)
+
+
+def resolve_grata_model(model_id: str) -> str:
+    clean = str(model_id or "").strip()
+    return GRATA_MODEL_MAP.get(clean, clean)
 
 
 def resolve_backend_model(
@@ -326,8 +348,11 @@ def resolve_backend_model(
     explicit = parse_model_map(model_map_raw)
     if clean in explicit:
         return explicit[clean]
-    if (provider or "").strip().lower() == "openrouter":
+    prov = (provider or "").strip().lower()
+    if prov == "openrouter":
         return resolve_openrouter_model(clean)
+    if prov == "grata":
+        return resolve_grata_model(clean)
     return clean
 
 
@@ -818,6 +843,8 @@ def known_model_aliases(model_map_raw: str = "") -> List[str]:
     return sorted(
         set(OPENROUTER_MODEL_MAP)
         | set(OPENROUTER_MODEL_MAP.values())
+        | set(GRATA_MODEL_MAP)
+        | set(GRATA_MODEL_MAP.values())
         | set(explicit)
     )
 

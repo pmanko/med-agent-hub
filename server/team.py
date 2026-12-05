@@ -1806,7 +1806,7 @@ async def _prepare_chat_payload(
         payload["num_ctx"] = ollama_num_ctx
     reasoning_effort = str(getattr(llm_config, "reasoning_effort", "none") or "").strip().lower()
     if (
-        is_litellm_or_ollama
+        (is_litellm_or_ollama or llm_config.is_openrouter)
         and reasoning_effort
         and reasoning_effort not in {"auto", "default"}
     ):
@@ -1904,11 +1904,21 @@ async def _chat(
             headers=headers,
             timeout=router_timeout,
         )
-        if resp.status_code == 400 and llm_config.is_openrouter:
+        if resp.status_code == 400 and (
+            llm_config.is_openrouter or getattr(llm_config, "is_grata", False)
+        ):
             retry_payload = _without_json_schema_payload(payload)
+            if retry_payload is None and "reasoning_effort" in payload:
+                retry_payload = {
+                    k: v for k, v in payload.items() if k != "reasoning_effort"
+                }
+            elif retry_payload is not None and "reasoning_effort" in retry_payload:
+                err_lower = resp.text[:400].lower()
+                if "reasoning" in err_lower:
+                    retry_payload.pop("reasoning_effort", None)
             if retry_payload is not None:
                 logger.warning(
-                    "openrouter rejected json_schema for %s (%s); retrying without response_format",
+                    "remote provider rejected payload for %s (%s); retrying compatible fallback",
                     upstream_model,
                     resp.text[:200],
                 )
@@ -2124,18 +2134,34 @@ async def _stream_chat_chunks(
                     body_bytes = await resp.aread()
                     if (
                         resp.status_code == 400
-                        and llm_config.is_openrouter
+                        and (
+                            llm_config.is_openrouter
+                            or getattr(llm_config, "is_grata", False)
+                        )
                         and not fallback_attempted
                     ):
+                        body_str = body_bytes.decode("utf-8", errors="replace")
                         retry_payload = _without_json_schema_payload(active_payload)
+                        if retry_payload is None and "reasoning_effort" in active_payload:
+                            retry_payload = {
+                                k: v
+                                for k, v in active_payload.items()
+                                if k != "reasoning_effort"
+                            }
+                        elif (
+                            retry_payload is not None
+                            and "reasoning_effort" in retry_payload
+                            and "reasoning" in body_str[:400].lower()
+                        ):
+                            retry_payload.pop("reasoning_effort", None)
                         if retry_payload is not None:
                             fallback_attempted = True
                             retry_payload["stream"] = True
                             active_payload = retry_payload
                             logger.warning(
-                                "openrouter rejected json_schema stream for %s (%s); retrying without response_format",
+                                "remote provider rejected stream payload for %s (%s); retrying fallback",
                                 upstream_model,
-                                body_bytes.decode("utf-8", errors="replace")[:200],
+                                body_str[:200],
                             )
                             continue
                     logger.error(

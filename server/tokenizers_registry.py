@@ -60,7 +60,15 @@ def infer_tokenizer_family(model: str = "") -> str:
 def get_exact_token_counter(tokenizer_family: str = "gemma4") -> Callable[[str], int]:
     """Return an exact offline ``text -> int`` token counter for ``tokenizer_family``."""
     fam = (tokenizer_family or "gemma4").strip().lower()
-    if fam in {"gemma", "gemma4", "gemma-4", "gemma3", "medgemma"}:
+    if fam in {
+        "gemma",
+        "gemma4",
+        "gemma-4",
+        "gemma3",
+        "medgemma",
+        "medgemma2",
+        "medgemma-2",
+    }:
         tok = _load_gemma4_tokenizer()
 
         def _count_gemma4(text: str) -> int:

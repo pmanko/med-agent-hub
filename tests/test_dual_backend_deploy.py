@@ -189,6 +189,10 @@ def test_openrouter_open_weight_presets_resolve_to_live_openrouter_slugs():
         "qwen-3.5-9b": "qwen/qwen3.5-9b",
         "qwen3-14b": "qwen/qwen3-14b",
         "qwen3.6-35b": "qwen/qwen3.6-35b-a3b",
+        "qwen4-35b": "qwen/qwen4-35b-a3b",
+        "qwen-4-35b": "qwen/qwen4-35b-a3b",
+        "medgemma-2-26b": "google/medgemma-2-26b-a4b-it",
+        "medgemma-2-e4b": "google/medgemma-2-e4b-it",
     }
     for alias, slug in expected.items():
         assert levels_loader.resolve_openrouter_model(alias) == slug
@@ -309,3 +313,136 @@ def test_offline_gemma4_tokenizer_prevents_punctuation_inflation_on_large_charts
     )
     assert view.patient_complete is True
     assert len(view.records) == 490
+
+    # Qwen4 35B via tiktoken o200k_base also preserves 100% full-chart invariance (0 excluded records)
+    qwen_view = asyncio.run(
+        context_sources.select_context(
+            ledger,
+            question="What was his most recent HIV viral load result?",
+            model="qwen/qwen4-35b-a3b",
+            budget=budget,
+            counter=counter,
+        )
+    )
+    assert qwen_view.patient_complete is True
+    assert len(qwen_view.records) == 490
+
+
+def test_medgemma2_gguf_manifest_and_gemma4_tokenizer_mapping(monkeypatch, tmp_path):
+    from server import tokenizers_registry
+
+    monkeypatch.delenv("LLAMA_MODELS_MANIFEST", raising=False)
+    monkeypatch.setenv("LLAMA_MODEL_DIR", str(tmp_path))
+    records = model_provisioner.load_pinned_manifest()
+    assert "medgemma-2-e4b" in records
+    assert "medgemma-2-26b" in records
+    assert "ggml-org/medgemma-2-E4B-it-GGUF" in records["medgemma-2-e4b"].source_url
+    assert "ggml-org/medgemma-2-26B-A4B-it-GGUF" in records["medgemma-2-26b"].source_url
+    assert tokenizers_registry.infer_tokenizer_family("medgemma-2-26b") == "gemma4"
+    assert tokenizers_registry.infer_tokenizer_family("medgemma-2-e4b") == "gemma4"
+    assert tokenizers_registry.infer_tokenizer_family("qwen/qwen4-35b-a3b") == "o200k_base"
+
+
+def test_openrouter_qwen4_sets_reasoning_effort_none_by_default(monkeypatch):
+    cfg = config.LLMConfig(
+        provider="openrouter",
+        openrouter_base_url="https://openrouter.example/api/v1",
+        openrouter_api_key="or-test-key",
+    )
+    _set_llm_config(monkeypatch, cfg)
+    captured = {}
+
+    class FakeClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            captured["json"] = json
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": '{"answer":"ok"}'}}
+                    ]
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    asyncio.run(
+        team._chat(
+            FakeClient(),
+            "qwen4-35b",
+            [{"role": "system", "content": "Chart"}, {"role": "user", "content": "Q1"}],
+        )
+    )
+    assert captured["json"]["model"] == "qwen/qwen4-35b-a3b"
+    assert captured["json"]["reasoning_effort"] == "none"
+
+
+def test_grata_house_1_provider_readiness(monkeypatch):
+    unconfigured = config.LLMConfig(
+        provider="grata",
+        grata_base_url="https://api.grata.example/v1",
+        grata_api_key="",
+        hub_api_key="",
+    )
+    _set_llm_config(monkeypatch, unconfigured)
+    assert unconfigured.is_grata is True
+    assert unconfigured.is_remote_openai is True
+    assert unconfigured.use_local_tokenizer is True
+
+    client = TestClient(main.app)
+    resp_unauth = client.get("/v1/models")
+    assert resp_unauth.status_code == 200
+    body_unauth = resp_unauth.json()
+    by_id_unauth = {item["id"]: item for item in body_unauth["data"]}
+    assert by_id_unauth["grata-house-1-pro"]["available"] is False
+    assert by_id_unauth["grata-house-1-pro"]["unavailable_reasons"] == [
+        "grata_api_key_not_configured"
+    ]
+    assert (
+        by_id_unauth["grata-house-1-pro"]["resolved_backend_model"] == "house-1.0-pro"
+    )
+    assert (
+        by_id_unauth["grata-house-1-flash"]["resolved_backend_model"]
+        == "house-1.0-flash"
+    )
+
+    configured = config.LLMConfig(
+        provider="grata",
+        grata_base_url="https://api.grata.example/v1",
+        grata_api_key="grata-test-key",
+        hub_api_key="",
+    )
+    _set_llm_config(monkeypatch, configured)
+    resp_ok = client.get("/v1/models")
+    assert resp_ok.status_code == 200
+    by_id_ok = {item["id"]: item for item in resp_ok.json()["data"]}
+    assert by_id_ok["grata-house-1-pro"]["available"] is True
+    assert by_id_ok["grata-house-1-flash"]["available"] is True
+
+    captured = {}
+
+    class FakeGrataClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": '{"answer":"ok"}'}}
+                    ]
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    msg = asyncio.run(
+        team._chat(
+            FakeGrataClient(),
+            "grata-house-1-pro",
+            [{"role": "user", "content": "Hello"}],
+        )
+    )
+    assert msg["content"] == '{"answer":"ok"}'
+    assert captured["url"] == "https://api.grata.example/v1/chat/completions"
+    assert captured["json"]["model"] == "house-1.0-pro"
+    assert captured["headers"]["Authorization"] == "Bearer grata-test-key"
