@@ -1831,6 +1831,98 @@ def test_querystore_source_retries_when_slice_and_ledger_snapshots_differ():
     ] == "snap-2"
 
 
+def test_querystore_source_skips_context_slice_on_normal_chart_and_preserves_prefix_invariance(
+    monkeypatch,
+):
+    from server import engine, team as stages
+    from server.levels_loader import compile_execution_spec
+    from server.querystore_client import QueryStoreClient
+
+    requested_urls: list[str] = []
+    ledger_records = [
+        {
+            "resourceType": "Observation",
+            "resourceUuid": f"obs-{idx}",
+            "date": f"2026-01-{(idx % 20) + 1:02d}",
+            "text": f"(2026-01-{(idx % 20) + 1:02d}) Weight: {60 + idx} kg",
+        }
+        for idx in range(1, 25)
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(req.url))
+        if "mode=context" in str(req.url) or "/search" in str(req.url):
+            raise AssertionError(f"Unexpected per-turn slice/search call: {req.url}")
+        if req.headers.get("If-None-Match") == '"etag-fast"':
+            return httpx.Response(
+                304,
+                headers={"ETag": '"etag-fast"', "X-Chart-Snapshot-Id": "snap-fast"},
+                request=req,
+            )
+        return httpx.Response(
+            200,
+            headers={"ETag": '"etag-fast"', "X-Chart-Snapshot-Id": "snap-fast"},
+            json={
+                "results": ledger_records,
+                "totalCount": len(ledger_records),
+                "chartTruncated": False,
+                "projectionComplete": True,
+                "snapshotId": "snap-fast",
+            },
+            request=req,
+        )
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "server.querystore_client.httpx.AsyncClient",
+        lambda **kwargs: real_async_client(transport=transport, **kwargs),
+    )
+    qs_client = QueryStoreClient("http://openmrs/openmrs", "service", "secret")
+    cache = PatientLedgerCache()
+    source = QueryStoreSource(qs_client, cache=cache)
+    registry = SourceRegistry([source, StaticKnowledgeSource()])
+    profile = compile_execution_spec("gemma-4-12b", {"mode": "quick"})
+
+    state_q1 = engine._State(
+        messages=[{"role": "user", "content": "What was her earliest weight?"}]
+    )
+    asyncio.run(
+        engine._prepare_context(
+            engine.ExecutionRequest(
+                profile=profile,
+                messages=state_q1.messages,
+                patient="patient-fast",
+                source_registry=registry,
+            ),
+            state_q1,
+        )
+    )
+
+    state_q2 = engine._State(
+        messages=[{"role": "user", "content": "What was her most recent weight?"}]
+    )
+    asyncio.run(
+        engine._prepare_context(
+            engine.ExecutionRequest(
+                profile=profile,
+                messages=state_q2.messages,
+                patient="patient-fast",
+                source_registry=registry,
+            ),
+            state_q2,
+        )
+    )
+
+    # Only patientrecord ledger fetches (200 + 304 ETag revalidation); zero mode=context or /search calls!
+    assert len(requested_urls) in {1, 2}
+    assert all("mode=context" not in u and "/search" not in u for u in requested_urls)
+    ans_q1 = stages._answer_messages(state_q1.messages, "Synth.", state_q1.gathered)
+    ans_q2 = stages._answer_messages(state_q2.messages, "Synth.", state_q2.gathered)
+    assert ans_q1[0] == ans_q2[0]
+    assert ans_q1[0]["role"] == "system"
+
+
 def test_querystore_source_fails_when_snapshot_race_persists():
     client = _FakeQueryStoreClient(
         [

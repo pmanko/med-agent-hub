@@ -65,6 +65,8 @@ def test_every_stage_starts_with_the_same_evidence_and_records_and_keeps_its_ins
     )
     records = stages.records_message(state.chart, state.gathered)
 
+    assert records["role"] == "system"
+    assert state.messages[0]["role"] == "system"
     assert "Requester:" not in records["content"]
     assert state.messages[0]["content"] == (
         records["content"] + "\n\nRequester: Organizational: Nurse at Outpatient Clinic"
@@ -75,6 +77,10 @@ def test_every_stage_starts_with_the_same_evidence_and_records_and_keeps_its_ins
     for messages in (state.messages, indepth, review, indepth_review):
         text = "\n".join(str(m.get("content")) for m in messages)
         assert text.count(state.gathered) == 1
+        for prev_msg, next_msg in zip(messages, messages[1:]):
+            assert not (
+                prev_msg.get("role") == "user" and next_msg.get("role") == "user"
+            )
     assert [s["stage"] for s in state.steps if s.get("mode") == "answer_records"] == [
         "indepth",
         "answer_review",
@@ -242,21 +248,39 @@ def test_prefix_message_stays_byte_identical_across_questions_and_turns_with_sup
     )
     asyncio.run(engine._prepare_context(req_t3, state_t3))
 
-    # msg[0] must be 100% byte-for-byte identical across Turn 1, Turn 2, and Turn 3
+    # msg[0] must be a single system message, 100% byte-for-byte identical across Turns 1..3,
+    # holding all 14 patient records while excluding question-specific supplemental references.
+    assert state_t1.messages[0]["role"] == "system"
+    assert state_t2.messages[0]["role"] == "system"
+    assert state_t3.messages[0]["role"] == "system"
     assert str(state_t1.messages[0]["content"]) == str(state_t2.messages[0]["content"])
     assert str(state_t1.messages[0]["content"]) == str(state_t3.messages[0]["content"])
+    assert "[1] (2026-01-26) Drug order: Stavudine" in state_t1.messages[0]["content"]
+    assert "Return visit date: 2026-02-23" in state_t1.messages[0]["content"]
     assert "Allergy: Sulfonamides" in state_t1.messages[0]["content"]
+    assert "Patient: Zabella Talai Halambe" in state_t1.messages[0]["content"]
     assert "KnowledgeReference" not in state_t1.messages[0]["content"]
     assert "Drug reference" not in state_t1.messages[0]["content"]
 
-    # Question-specific records and KnowledgeReference/DrugReference live in the trailing turn message
-    t1_trailing = stages.with_gathered("Answer instruction.", state_t1.gathered, state_t1.messages)
-    t2_trailing = stages.with_gathered("Answer instruction.", state_t2.gathered, state_t2.messages)
-    t3_trailing = stages.with_gathered("Answer instruction.", state_t3.gathered, state_t3.messages)
-    assert "[1] (2026-01-26) Drug order: Stavudine" in t1_trailing
-    assert "KnowledgeReference" in t1_trailing
-    assert "Return visit date: 2026-02-23" in t2_trailing
-    assert "Patient: Zabella Talai Halambe" in t3_trailing
+    # Synthesis _answer_messages emits [system(prefix + instr), user(Q1), assistant(A1), ..., user(Q_t + supp)]
+    # with zero consecutive user messages and identical messages[0] across all turns.
+    ans_t1 = stages._answer_messages(state_t1.messages, "Answer instruction.", state_t1.gathered)
+    ans_t2 = stages._answer_messages(state_t2.messages, "Answer instruction.", state_t2.gathered)
+    ans_t3 = stages._answer_messages(state_t3.messages, "Answer instruction.", state_t3.gathered)
+    assert ans_t1[0] == ans_t2[0] == ans_t3[0]
+    assert ans_t1[0]["role"] == "system"
+    assert [m["role"] for m in ans_t1] == ["system", "user"]
+    assert [m["role"] for m in ans_t2] == ["system", "user", "assistant", "user"]
+    assert [m["role"] for m in ans_t3] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert "KnowledgeReference" in ans_t1[-1]["content"]
+    assert "How does her stavudine regimen compare" in ans_t1[-1]["content"]
 
     # Review and In-Depth validation messages on Turn 1 share the exact same prefix msg[0]
     review_msgs = stages._answer_validation_messages(
@@ -270,9 +294,88 @@ def test_prefix_message_stays_byte_identical_across_questions_and_turns_with_sup
         answer_text=ANSWER,
         claims=CLAIMS,
     )
+    assert review_msgs[0]["role"] == "system"
     assert str(review_msgs[0]["content"]) == str(indepth_review_msgs[0]["content"])
-    assert "[1] (2026-01-26) Drug order: Stavudine" in review_msgs[1]["content"]
-    assert "[1] (2026-01-26) Drug order: Stavudine" in indepth_review_msgs[1]["content"]
+    assert "[1] (2026-01-26) Drug order: Stavudine" in review_msgs[0]["content"]
+    assert "KnowledgeReference" in review_msgs[1]["content"]
+    assert "KnowledgeReference" in indepth_review_msgs[1]["content"]
+
+
+def test_query_sliced_oversized_chart_keeps_invariant_safety_prefix_and_defers_overflow_to_turn():
+    from server.context_sources import _tag_chart_text
+
+    sliced_chart = _tag_chart_text(
+        (
+            "[1] (2026-01-26) Drug order: Stavudine 30 MG\n"
+            "[13] (2025-09-09) Allergy: Sulfonamides — Rash (severe)\n"
+            "[42] KnowledgeReference WHO HIV Guidelines: First-line ART.\n"
+        ),
+        patient_complete=False,
+    )
+    rec = stages.records_message(sliced_chart, "Structured temporal facts")
+    assert rec["role"] == "system"
+    assert "[13] (2025-09-09) Allergy: Sulfonamides" in rec["content"]
+    assert "[1] (2026-01-26) Drug order: Stavudine" not in rec["content"]
+    assert "KnowledgeReference" not in rec["content"]
+    turn_chart = getattr(rec["content"], "turn_chart", "")
+    assert "[1] (2026-01-26) Drug order: Stavudine" in turn_chart
+    assert "KnowledgeReference" in turn_chart
+
+
+def test_anaphoric_followup_retains_kb_reference_without_mutating_system_prefix():
+    mappings = [
+        {
+            "resourceType": "Observation",
+            "resourceUuid": "obs-sbp",
+            "date": "2026-01-26",
+            "text": "(2026-01-26) Systolic blood pressure: 110 mmHg",
+        },
+        {
+            "resourceType": "Observation",
+            "resourceUuid": "obs-dbp",
+            "date": "2026-01-26",
+            "text": "(2026-01-26) Diastolic blood pressure: 60 mmHg",
+        },
+    ]
+    chart = "".join(f"[{i}] {m['text']}\n" for i, m in enumerate(mappings, start=1))
+    registry = patient_source_registry(chart, mappings)
+    profile = compile_execution_spec("gemma-4-12b", {"mode": "quick"})
+
+    state_t1 = engine._State(
+        messages=[{"role": "user", "content": "What was her most recent blood pressure?"}]
+    )
+    req_t1 = engine.ExecutionRequest(
+        profile=profile,
+        messages=state_t1.messages,
+        patient="patient-bp",
+        source_registry=registry,
+        token_counter=ExactWordCounter(),
+    )
+    asyncio.run(engine._prepare_context(req_t1, state_t1))
+
+    state_t2 = engine._State(
+        messages=[
+            {"role": "user", "content": "What was her most recent blood pressure?"},
+            {
+                "role": "assistant",
+                "content": "Her most recent blood pressure was 110/60 mmHg [1][2].",
+            },
+            {"role": "user", "content": "Is that within a normal range?"},
+        ]
+    )
+    req_t2 = engine.ExecutionRequest(
+        profile=profile,
+        messages=state_t2.messages,
+        patient="patient-bp",
+        source_registry=registry,
+        token_counter=ExactWordCounter(),
+    )
+    asyncio.run(engine._prepare_context(req_t2, state_t2))
+
+    assert str(state_t1.messages[0]["content"]) == str(state_t2.messages[0]["content"])
+    ans_t2 = stages._answer_messages(state_t2.messages, "Answer instruction.", state_t2.gathered)
+    assert [m["role"] for m in ans_t2] == ["system", "user", "assistant", "user"]
+    assert "140 mmHg" in ans_t2[-1]["content"]
 
 
 def test_select_answer_context_reserves_multi_turn_headroom_for_large_temporal_prefix():

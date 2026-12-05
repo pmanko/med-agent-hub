@@ -233,6 +233,24 @@ def _parse_check_response(
     )
 
 
+def _filter_active_order_records(
+    records: Sequence[Dict[str, Any]], reference_date: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Exclude completed/expired finite-duration drug orders before calling ``ddi-service``."""
+    out: List[Dict[str, Any]] = []
+    for rec in records or ():
+        if str(rec.get("resourceType") or "").strip().lower() == "drug_order":
+            if not drug_safety._order_is_active(
+                rec.get("metadata") or {},
+                reference_date,
+                order_date=rec.get("date"),
+                text=rec.get("text"),
+            ):
+                continue
+        out.append(rec)
+    return out
+
+
 async def aprepare_ddi_context(
     chart_text: str,
     mappings: List[Dict[str, Any]],
@@ -251,7 +269,7 @@ async def aprepare_ddi_context(
             issue="check_disabled" if not base_url else "empty_chart",
         )
     req_body = {
-        "records": records or [],
+        "records": _filter_active_order_records(records or [], reference_date),
         "reference_date": reference_date,
         "question": question or "",
         "exposure_complete": exposure_complete,
@@ -299,7 +317,7 @@ def prepare_ddi_context(
             issue="check_disabled" if not base_url else "empty_chart",
         )
     req_body = {
-        "records": records or [],
+        "records": _filter_active_order_records(records or [], reference_date),
         "reference_date": reference_date,
         "question": question or "",
         "exposure_complete": exposure_complete,

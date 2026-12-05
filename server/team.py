@@ -33,6 +33,7 @@ from .context_sources import (
     ChatTokenCounter,
     ContextSourceError,
     InsufficientContextError,
+    is_chart_message,
 )
 from .levels_loader import resolve_backend_model
 from .prompt_loader import load_prompt
@@ -1789,11 +1790,32 @@ async def _prepare_chat_payload(
         payload["tool_choice"] = "auto"
     if response_format is not None:
         payload["response_format"] = response_format
-    if not is_remote:
+    is_ollama_target = str(upstream_model or "").startswith("ollama/") or (
+        (llm_config.provider or "").strip().lower() == "ollama"
+    )
+    is_litellm_or_ollama = is_ollama_target or (
+        (llm_config.provider or "").strip().lower() in {"ollama", "litellm"}
+    )
+    if not is_remote and not is_ollama_target:
         if repeat_penalty is not None:
             payload["repeat_penalty"] = repeat_penalty
         if dry_multiplier is not None:
             payload["dry_multiplier"] = dry_multiplier
+    elif is_litellm_or_ollama and repeat_penalty is not None:
+        # Ollama and LiteLLM ollama_chat natively support repeat_penalty (preventing
+        # structured-output repetition loops inside table blocks), while dry_multiplier
+        # remains llama.cpp-only.
+        payload["repeat_penalty"] = repeat_penalty
+    ollama_num_ctx = int(getattr(llm_config, "ollama_num_ctx", 0) or 0)
+    if ollama_num_ctx > 0 and is_litellm_or_ollama:
+        payload["num_ctx"] = ollama_num_ctx
+    reasoning_effort = str(getattr(llm_config, "reasoning_effort", "none") or "").strip().lower()
+    if (
+        (is_litellm_or_ollama or llm_config.is_openrouter)
+        and reasoning_effort
+        and reasoning_effort not in {"auto", "default"}
+    ):
+        payload["reasoning_effort"] = reasoning_effort
 
     budget = _CHAT_BUDGET.get()
     if budget is not None:
@@ -1887,11 +1909,21 @@ async def _chat(
             headers=headers,
             timeout=router_timeout,
         )
-        if resp.status_code == 400 and llm_config.is_openrouter:
+        if resp.status_code == 400 and (
+            llm_config.is_openrouter or getattr(llm_config, "is_grata", False)
+        ):
             retry_payload = _without_json_schema_payload(payload)
+            if retry_payload is None and "reasoning_effort" in payload:
+                retry_payload = {
+                    k: v for k, v in payload.items() if k != "reasoning_effort"
+                }
+            elif retry_payload is not None and "reasoning_effort" in retry_payload:
+                err_lower = resp.text[:400].lower()
+                if "reasoning" in err_lower:
+                    retry_payload.pop("reasoning_effort", None)
             if retry_payload is not None:
                 logger.warning(
-                    "openrouter rejected json_schema for %s (%s); retrying without response_format",
+                    "remote provider rejected payload for %s (%s); retrying compatible fallback",
                     upstream_model,
                     resp.text[:200],
                 )
@@ -1919,6 +1951,29 @@ async def _chat(
 _DEFAULT_CHAT = _chat
 
 
+_INLINE_THOUGHT_BLOCK_RE = re.compile(
+    r"(?:<unused94>.*?<unused95>|<think>.*?</think>)\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_inline_thought_blocks(text: str) -> str:
+    """Strip Gemma 3 / MedGemma 1.5 ``<unused94>...<unused95>`` and ``<think>...</think>`` blocks."""
+    if not text:
+        return ""
+    lower = text.lower()
+    if "<unused94>" not in lower and "<think>" not in lower:
+        return text
+    cleaned = _INLINE_THOUGHT_BLOCK_RE.sub("", text)
+    for open_tag in ("<unused94>", "<think>"):
+        idx = cleaned.lower().find(open_tag)
+        if idx >= 0:
+            brace = cleaned.find("{", idx)
+            if brace > idx:
+                cleaned = cleaned[:idx] + cleaned[brace:]
+    return cleaned
+
+
 class _AnswerJsonDeltaExtractor:
     """Incrementally extract decoded characters of the top-level JSON ``"answer"`` string field."""
 
@@ -1934,6 +1989,7 @@ class _AnswerJsonDeltaExtractor:
         self._unicode_buf = ""
         self._current_string = ""
         self._last_key: Optional[str] = None
+        self._pre_json_buf = ""
 
     def _decode_char(self, ch: str) -> Optional[str]:
         if self._unicode_remaining > 0:
@@ -1972,6 +2028,31 @@ class _AnswerJsonDeltaExtractor:
     def feed(self, chunk: str) -> str:
         if not chunk or self._state == "done":
             return ""
+        if self._depth == 0 and not self._in_string:
+            combined = self._pre_json_buf + chunk
+            stripped_lead = combined.lstrip()
+            if not stripped_lead:
+                self._pre_json_buf = ""
+                return ""
+            if stripped_lead.startswith("<"):
+                cleaned = _INLINE_THOUGHT_BLOCK_RE.sub("", combined)
+                lead = cleaned.lstrip()
+                low_lead = lead.lower()
+                if any(
+                    tag.startswith(low_lead) or low_lead.startswith(tag)
+                    for tag in ("<unused94>", "<think>")
+                ):
+                    self._pre_json_buf = cleaned
+                    return ""
+                brace_idx = cleaned.find("{")
+                if brace_idx < 0:
+                    self._pre_json_buf = cleaned
+                    return ""
+                chunk = cleaned[brace_idx:]
+                self._pre_json_buf = ""
+            else:
+                self._pre_json_buf = ""
+                chunk = combined
         out: List[str] = []
         for ch in chunk:
             if self._state == "in_answer":
@@ -2107,18 +2188,34 @@ async def _stream_chat_chunks(
                     body_bytes = await resp.aread()
                     if (
                         resp.status_code == 400
-                        and llm_config.is_openrouter
+                        and (
+                            llm_config.is_openrouter
+                            or getattr(llm_config, "is_grata", False)
+                        )
                         and not fallback_attempted
                     ):
+                        body_str = body_bytes.decode("utf-8", errors="replace")
                         retry_payload = _without_json_schema_payload(active_payload)
+                        if retry_payload is None and "reasoning_effort" in active_payload:
+                            retry_payload = {
+                                k: v
+                                for k, v in active_payload.items()
+                                if k != "reasoning_effort"
+                            }
+                        elif (
+                            retry_payload is not None
+                            and "reasoning_effort" in retry_payload
+                            and "reasoning" in body_str[:400].lower()
+                        ):
+                            retry_payload.pop("reasoning_effort", None)
                         if retry_payload is not None:
                             fallback_attempted = True
                             retry_payload["stream"] = True
                             active_payload = retry_payload
                             logger.warning(
-                                "openrouter rejected json_schema stream for %s (%s); retrying without response_format",
+                                "remote provider rejected stream payload for %s (%s); retrying fallback",
                                 upstream_model,
-                                body_bytes.decode("utf-8", errors="replace")[:200],
+                                body_str[:200],
                             )
                             continue
                     logger.error(
@@ -2183,8 +2280,11 @@ async def _stream_chat_chunks(
 
 def _message_text(msg: Dict[str, Any]) -> str:
     """Read assistant text from standard or reasoning-content backend responses."""
-    return (msg.get("content") or "").strip() or (
-        msg.get("reasoning_content") or ""
+    content = _strip_inline_thought_blocks(str(msg.get("content") or "")).strip()
+    if content:
+        return content
+    return _strip_inline_thought_blocks(
+        str(msg.get("reasoning_content") or "")
     ).strip()
 
 
@@ -2259,6 +2359,25 @@ def _is_substantive_answer(text: Optional[str]) -> bool:
 
 
 _COMPACT_CITATIONS_RE = re.compile(r"\[(\d+(?:\s*[,/]\s*\d+)+)\]")
+_CITATIONS_ARRAY_PREFIX_RE = re.compile(r'"citations"\s*:\s*\[([^\]]*)\]')
+
+
+def _salvage_truncated_answer_envelope(cleaned_raw: str) -> Optional[Dict[str, Any]]:
+    """Salvage a completed top-level ``"answer"`` string when trailing ``blocks`` truncate at max_tokens."""
+    if not cleaned_raw:
+        return None
+    extractor = _AnswerJsonDeltaExtractor()
+    answer = extractor.feed(cleaned_raw)
+    if extractor._state != "done" or not _is_substantive_answer(answer):
+        return None
+    citations: List[int] = []
+    cit_match = _CITATIONS_ARRAY_PREFIX_RE.search(cleaned_raw)
+    if cit_match:
+        for num in re.findall(r"\b\d+\b", cit_match.group(1)):
+            val = int(num)
+            if val not in citations:
+                citations.append(val)
+    return {"answer": answer, "citations": citations, "blocks": []}
 
 
 def _normalize_envelope(raw: str) -> str:
@@ -2269,14 +2388,32 @@ def _normalize_envelope(raw: str) -> str:
     inline [N] chart-record markers into ``citations`` so the count is not lost when the model
     cites in prose but leaves the array empty. Returns `raw` unchanged if it is not parseable JSON.
     """
+    cleaned_raw = _strip_inline_thought_blocks(str(raw or "")).strip()
+    if cleaned_raw.startswith("```"):
+        fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned_raw, re.S)
+        if fence_match:
+            cleaned_raw = fence_match.group(1).strip()
+    if not cleaned_raw.startswith("{"):
+        first_brace = cleaned_raw.find("{")
+        last_brace = cleaned_raw.rfind("}")
+        if 0 <= first_brace < last_brace:
+            cleaned_raw = cleaned_raw[first_brace : last_brace + 1]
     try:
-        env = json.loads(raw)
+        env = json.loads(cleaned_raw)
     except (json.JSONDecodeError, TypeError):
-        return raw
+        salvaged = _salvage_truncated_answer_envelope(cleaned_raw)
+        if salvaged is None:
+            return raw
+        logger.warning(
+            "salvaged completed answer (%d chars) from envelope with truncated trailing fields",
+            len(salvaged["answer"]),
+        )
+        env = salvaged
     if not isinstance(env, dict):
         return raw
     ans = env.get("answer")
     if isinstance(ans, str):
+        ans = _strip_inline_thought_blocks(ans)
         # Small synths mis-escape the section line breaks as RUNS of backslashes
         # ("**Answer**\\\\\\: text" / "**Answer**\\\\<newline>This"); collapse a run (+ an
         # optional trailing colon) to one newline, then the single literal \n, then tidy.
@@ -2789,6 +2926,100 @@ def _regate_after_rewrite(
     )
 
 
+def _coalesce_consecutive_user_messages(
+    msgs: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Ensure no two ``role: 'user'`` messages appear back-to-back in chat turns."""
+    out: List[Dict[str, Any]] = []
+    for raw in msgs:
+        msg = dict(raw)
+        if (
+            out
+            and msg.get("role") == "user"
+            and out[-1].get("role") == "user"
+            and isinstance(out[-1].get("content"), str)
+            and isinstance(msg.get("content"), str)
+        ):
+            prev = out[-1]["content"].rstrip()
+            curr = msg["content"].lstrip()
+            out[-1] = {
+                **out[-1],
+                "content": f"{prev}\n\n{curr}" if prev and curr else (prev or curr),
+            }
+        else:
+            out.append(msg)
+    return out
+
+
+def _turn_supplement_suffix(
+    base_messages: Sequence[Mapping[str, Any]], existing_text: str = ""
+) -> str:
+    """Render turn-specific supplemental snippets deferred from the patient-invariant prefix."""
+    parts: List[str] = []
+    turn_gathered = _extract_turn_gathered(base_messages)
+    if turn_gathered and turn_gathered not in existing_text:
+        parts.append(turn_gathered.strip())
+    turn_chart = _extract_turn_chart(base_messages)
+    if turn_chart and turn_chart.strip() not in existing_text:
+        parts.append(_TURN_RECORDS_HEADER + turn_chart.rstrip("\n"))
+    return "\n\n".join(part for part in parts if part)
+
+
+def _answer_messages(
+    base_messages: Sequence[Mapping[str, Any]],
+    answer_instruction: str,
+    gathered: str,
+    *,
+    extra_msgs: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Build ``[system(invariant_prefix + answer_instruction), user(Q1), assistant(A1), ..., user(Q_t + turn_extras)]``.
+
+    Keeping ``messages[0]`` a single ``role: 'system'`` message with all patient-invariant
+    evidence plus the static synthesis instructions makes the entire prefix identical across
+    every single-turn and multi-turn question on the same patient, while folding turn-specific
+    supplemental snippets into the final ``user`` message avoids consecutive ``user`` turns.
+    """
+    has_gathered = not gathered or any(
+        isinstance(m.get("content"), str) and gathered in m["content"]
+        for m in base_messages
+    )
+    system_parts: List[str] = []
+    turn_inputs: List[Mapping[str, Any]] = []
+    for message in base_messages:
+        if message.get("role") == "system":
+            text = str(message.get("content") or "").strip()
+            if text:
+                system_parts.append(text)
+        else:
+            turn_inputs.append(message)
+    if not has_gathered and gathered:
+        system_parts.append(gathered.strip())
+    if answer_instruction and answer_instruction.strip() not in system_parts:
+        system_parts.append(answer_instruction.strip())
+
+    turns = _coalesce_consecutive_user_messages(turn_inputs)
+    if turns and turns[-1].get("role") == "user" and isinstance(turns[-1].get("content"), str):
+        base_q = turns[-1]["content"]
+        suffix = _turn_supplement_suffix(base_messages, base_q)
+        if suffix:
+            turns[-1] = {
+                **turns[-1],
+                "content": f"{base_q.rstrip()}\n\n{suffix}" if base_q.strip() else suffix,
+            }
+    else:
+        suffix = _turn_supplement_suffix(base_messages, "")
+        turns.append({"role": "user", "content": suffix or "Please answer from the chart."})
+
+    if extra_msgs:
+        turns = _coalesce_consecutive_user_messages([*turns, *extra_msgs])
+
+    out: List[Dict[str, Any]] = []
+    if system_parts:
+        out.append({"role": "system", "content": "\n\n".join(system_parts)})
+    out.extend(turns)
+    return out
+
+
 async def _synthesize_answer(
     client: httpx.AsyncClient,
     synth_model: str,
@@ -2806,9 +3037,11 @@ async def _synthesize_answer(
     """Answer synthesis bound to chartsearchai's response_format. Returns the (answer_text,
     citations, blocks) parsed from the envelope. FAIL-OPEN: returns ("", [], []) on any error.
     """
-    user = with_gathered(answer_instruction, gathered, base_messages)
-    messages = (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    messages = _answer_messages(
+        base_messages,
+        answer_instruction,
+        gathered,
+        extra_msgs=extra_msgs,
     )
     try:
         msg = await _chat(
@@ -2872,9 +3105,11 @@ async def _synthesize_answer_stream(
         yield ("result", result)
         return
 
-    user = with_gathered(answer_instruction, gathered, base_messages)
-    messages = (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    messages = _answer_messages(
+        base_messages,
+        answer_instruction,
+        gathered,
+        extra_msgs=extra_msgs,
     )
     extractor = _AnswerJsonDeltaExtractor()
     raw_pieces: List[str] = []
@@ -2958,17 +3193,49 @@ def _indepth_messages(
     *,
     extra_msgs: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    user = with_gathered(
-        indepth_instruction
-        + "\n\n=== DIRECT ANSWER (elaborate THIS; do not restate it) ===\n"
-        + answer_text,
-        gathered,
-        base_messages,
-        header="=== GATHERED KB / EVIDENCE ===\n",
+    has_gathered = not gathered or any(
+        isinstance(m.get("content"), str) and gathered in m["content"]
+        for m in base_messages
     )
-    return (
-        list(base_messages) + [{"role": "user", "content": user}] + (extra_msgs or [])
+    system_parts: List[str] = []
+    turn_inputs: List[Mapping[str, Any]] = []
+    for message in base_messages:
+        if message.get("role") == "system":
+            text = str(message.get("content") or "").strip()
+            if text:
+                system_parts.append(text)
+        else:
+            turn_inputs.append(message)
+    if not has_gathered and gathered:
+        system_parts.append("=== GATHERED KB / EVIDENCE ===\n" + gathered.strip())
+    if indepth_instruction and indepth_instruction.strip() not in system_parts:
+        system_parts.append(indepth_instruction.strip())
+
+    turns = _coalesce_consecutive_user_messages(turn_inputs)
+    direct_answer_section = (
+        "=== DIRECT ANSWER (elaborate THIS; do not restate it) ===\n" + answer_text
     )
+    if turns and turns[-1].get("role") == "user" and isinstance(turns[-1].get("content"), str):
+        base_q = turns[-1]["content"]
+        supp = _turn_supplement_suffix(base_messages, base_q)
+        tail = "\n\n".join(part for part in (supp, direct_answer_section) if part)
+        turns[-1] = {
+            **turns[-1],
+            "content": f"{base_q.rstrip()}\n\n{tail}" if base_q.strip() else tail,
+        }
+    else:
+        supp = _turn_supplement_suffix(base_messages, "")
+        tail = "\n\n".join(part for part in (supp, direct_answer_section) if part)
+        turns.append({"role": "user", "content": tail})
+
+    if extra_msgs:
+        turns = _coalesce_consecutive_user_messages([*turns, *extra_msgs])
+
+    out: List[Dict[str, Any]] = []
+    if system_parts:
+        out.append({"role": "system", "content": "\n\n".join(system_parts)})
+    out.extend(turns)
+    return out
 
 
 async def _validate_answer_label(
@@ -3140,16 +3407,30 @@ class _PrefixContent(str):
 
     turn_chart: str = ""
     turn_gathered: str = ""
+    caller_system: str = ""
+    is_records_prefix: bool = True
 
 
 def _with_turn_chart_attr(
-    content: str, turn_chart: str, turn_gathered: str = ""
+    content: str,
+    turn_chart: str,
+    turn_gathered: str = "",
+    *,
+    caller_system: str = "",
+    is_records_prefix: bool = False,
 ) -> str:
-    if not turn_chart and not turn_gathered:
+    if (
+        not turn_chart
+        and not turn_gathered
+        and not caller_system
+        and not is_records_prefix
+    ):
         return str(content)
     wrapped = _PrefixContent(content)
     wrapped.turn_chart = turn_chart
     wrapped.turn_gathered = turn_gathered
+    wrapped.caller_system = caller_system
+    wrapped.is_records_prefix = is_records_prefix
     return wrapped
 
 
@@ -3181,12 +3462,13 @@ def with_turn_records(instruction: str, turn_chart: str) -> str:
 def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
     """Partition rendered chart lines into (patient_invariant_prefix_chart, turn_specific_chart).
 
-    When ``gathered`` (chart-wide temporal facts) leads ``msg[0]``, keeping ``msg[0]`` strictly
-    patient-invariant lets the inference engine reuse the prompt prefix KV cache across questions
-    and multi-turn conversations on the same patient. Question-triggered supplemental records
-    (``KnowledgeReference``, ``DrugReference``) and question-selected subsets of larger patient
-    charts are deferred to the trailing turn instruction message (``msg[-1]``) with their
-    canonical ``[N]`` indices preserved.
+    When the patient chart is complete (all patient records fit within the context budget),
+    every patient record ``[1]..[P]`` stays in ``messages[0]`` (``role: 'system'``) so the
+    prefix is 100% question-invariant across single-turn and multi-turn queries on that
+    patient, while question-triggered supplemental records (``KnowledgeReference``,
+    ``DrugReference``) are deferred to the trailing user turn. When an oversized chart had
+    to be query-sliced, mandatory safety records remain in ``messages[0]`` and query-selected
+    records move to the trailing user turn with their canonical ``[N]`` indices preserved.
     """
     if not gathered or not chart:
         return chart, ""
@@ -3231,22 +3513,25 @@ def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
     has_invariant_patient = any(e[3] for e in patient_entries)
     if len(patient_entries) < 2 and not has_invariant_patient:
         return chart, ""
-    needs_patient_split = (
-        len(patient_entries) > 8
-        or (not is_contiguous_from_one and has_invariant_patient)
-        or (bool(patient_indices) and max(patient_indices) > 32)
+    explicit_complete = getattr(chart, "patient_complete", None)
+    patient_complete = (
+        bool(explicit_complete)
+        if explicit_complete is not None
+        else is_contiguous_from_one
+    )
+    needs_patient_split = (not patient_complete) and (
+        has_invariant_patient or len(patient_entries) > 8
     )
 
-    if not needs_patient_split and not supp_entries:
-        return chart, ""
-
-    if needs_patient_split:
+    if not needs_patient_split:
+        if not supp_entries:
+            return chart, ""
+        prefix_entries = patient_entries
+        turn_entries = supp_entries
+    else:
         prefix_entries = [e for e in patient_entries if e[3]]
         prefix_indices = {e[0] for e in prefix_entries}
         turn_entries = [e for e in entries if e[0] not in prefix_indices]
-    else:
-        prefix_entries = patient_entries
-        turn_entries = supp_entries
 
     if not turn_entries:
         return chart, ""
@@ -3263,11 +3548,12 @@ def split_chart_for_prefix(chart: str, gathered: str = "") -> Tuple[str, str]:
 
 
 def records_message(chart: str, gathered: str = "") -> Dict[str, Any]:
-    """The context message every stage sends first, so the router reads it once.
+    """The system context message every stage sends first, so the inference engine caches it once.
 
-    Gathered evidence (the chart-wide temporal facts, then any team notes) comes before
-    the patient-invariant records, while question-specific records are carried in the
-    trailing stage instruction so later answers on the same chart reuse the prefix.
+    Gathered evidence (the chart-wide temporal facts, terminology glossary, and any team notes)
+    leads the ``system`` prefix alongside patient-invariant records ``[1]..[P]``, while
+    question-triggered supplemental or query-sliced overflow records are deferred to the
+    trailing ``user`` turn so subsequent single-turn and multi-turn requests reuse the KV cache.
     """
     prefix_chart, turn_chart = split_chart_for_prefix(chart, gathered)
     content = (
@@ -3277,8 +3563,10 @@ def records_message(chart: str, gathered: str = "") -> Dict[str, Any]:
         + (prefix_chart or "(none)")
     )
     return {
-        "role": "user",
-        "content": _with_turn_chart_attr(content, turn_chart),
+        "role": "system",
+        "content": _with_turn_chart_attr(
+            content, turn_chart, is_records_prefix=True
+        ),
     }
 
 
@@ -3985,6 +4273,7 @@ async def _ensure_substantive_answer(
     # with RED confidence. Mirrors harness runner._row_is_good so the hub never ships what resume re-runs.
     if not _is_substantive_answer(answer_text):
         for i in range(max(1, max_loops)):
+            retry_temp = max(synth_temperature, 0.4 + 0.1 * i)
             attempt_text, attempt_cit, attempt_blk = await _synthesize_answer(
                 client,
                 synth_model,
@@ -3992,7 +4281,7 @@ async def _ensure_substantive_answer(
                 answer_instruction,
                 gathered,
                 response_format=response_format,
-                temperature=synth_temperature,
+                temperature=retry_temp,
                 max_tokens=max_tokens,
                 repeat_penalty=synth_repeat_penalty,
                 dry=synth_dry,
@@ -4170,9 +4459,18 @@ async def _gather_evidence(
     # The tool loop runs under the orchestrator's OWN system prompt — not chartsearchai's envelope
     # prompt, which biases a small model toward answering immediately. The caller's `messages` is
     # left untouched for the synthesis prefix.
+    orch_system_content = (
+        f"{orchestrator_system}\n\n{CHART_MARKER}\n{chart}"
+        if chart
+        else orchestrator_system
+    )
+    orch_turns = _coalesce_consecutive_user_messages(
+        [m for m in messages if m.get("role") != "system" and not is_chart_message(m)]
+    )
     loop_messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": orchestrator_system}
-    ] + [m for m in messages if m.get("role") != "system"]
+        {"role": "system", "content": orch_system_content},
+        *orch_turns,
+    ]
     tools = _tool_definitions(has_expert)
 
     try:

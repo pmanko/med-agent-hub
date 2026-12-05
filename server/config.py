@@ -17,16 +17,44 @@ load_dotenv(dotenv_path=os.getenv("UVICORN_ENV_FILE", ".env"))
 class LLMConfig:
     """OpenAI-compatible backend used by hub stages."""
 
-    base_url: str = os.getenv("LLM_BASE_URL", "http://localhost:8077")
-    provider: str = os.getenv("LLM_PROVIDER", "openai-compatible")
-    api_key: str = os.getenv("LLM_API_KEY", "")
+    base_url: str = (
+        os.getenv("LLM_BASE_URL")
+        or os.getenv("MED_AGENT_LLM_BASE_URL")
+        or "http://localhost:8077"
+    )
+    provider: str = (
+        os.getenv("LLM_PROVIDER")
+        or os.getenv("MED_AGENT_LLM_PROVIDER")
+        or "openai-compatible"
+    )
+    api_key: str = os.getenv("LLM_API_KEY") or os.getenv("MED_AGENT_LLM_API_KEY", "")
     openrouter_base_url: str = os.getenv(
         "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
     )
-    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
-    tokenizer_mode: str = os.getenv("LLM_TOKENIZER_MODE", "router")
-    model_map_raw: str = os.getenv("LLM_MODEL_MAP", "")
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY") or os.getenv(
+        "MED_AGENT_OPENROUTER_API_KEY", ""
+    )
+    grata_base_url: str = os.getenv(
+        "GRATA_BASE_URL", "https://api.grata.ai/v1"
+    )
+    grata_api_key: str = os.getenv("GRATA_API_KEY") or os.getenv(
+        "MED_AGENT_GRATA_API_KEY", ""
+    )
+    tokenizer_mode: str = (
+        os.getenv("LLM_TOKENIZER_MODE")
+        or os.getenv("MED_AGENT_LLM_TOKENIZER_MODE")
+        or "local"
+    )
+    model_map_raw: str = os.getenv("LLM_MODEL_MAP") or os.getenv(
+        "MED_AGENT_LLM_MODEL_MAP", ""
+    )
     hub_api_key: str = os.getenv("HUB_API_KEY", "")
+    ollama_num_ctx: int = int(
+        os.getenv("LLM_OLLAMA_NUM_CTX")
+        or os.getenv("MED_AGENT_OLLAMA_NUM_CTX")
+        or "65536"
+    )
+    reasoning_effort: str = os.getenv("LLM_REASONING_EFFORT", "none")
     temperature: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))
     max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2000"))
     request_timeout_seconds: float = float(
@@ -38,31 +66,51 @@ class LLMConfig:
         return (self.provider or "").strip().lower() == "openrouter"
 
     @property
+    def is_grata(self) -> bool:
+        return (self.provider or "").strip().lower() == "grata"
+
+    @property
     def is_remote_openai(self) -> bool:
         return (self.provider or "").strip().lower() in {
             "openrouter",
+            "grata",
             "openai",
             "remote",
+            "litellm",
+            "ollama",
+            "vllm",
         }
 
     @property
     def effective_base_url(self) -> str:
-        return self.openrouter_base_url if self.is_openrouter else self.base_url
+        if self.is_openrouter:
+            return self.openrouter_base_url
+        if self.is_grata:
+            return self.grata_base_url
+        return self.base_url
 
     @property
     def effective_api_key(self) -> str:
         if self.is_openrouter:
             return (self.openrouter_api_key or self.api_key or "").strip()
+        if self.is_grata:
+            return (self.grata_api_key or self.api_key or "").strip()
         return (self.api_key or "").strip()
 
     @property
     def use_local_tokenizer(self) -> bool:
-        mode = (self.tokenizer_mode or "router").strip().lower()
-        if mode == "local":
+        mode = (self.tokenizer_mode or "local").strip().lower()
+        if mode in {"local", "exact"}:
             return True
         if mode == "auto":
-            return self.is_remote_openai
-        return self.is_openrouter
+            return True
+        return (self.provider or "").strip().lower() in {
+            "openrouter",
+            "grata",
+            "litellm",
+            "ollama",
+            "vllm",
+        }
 
 
 @dataclass(frozen=True)
@@ -115,18 +163,24 @@ def resolve_hub_build_revision() -> str:
 
 
 def validate_config() -> None:
-    if (llm_config.tokenizer_mode or "router").strip().lower() not in {
+    if (llm_config.tokenizer_mode or "local").strip().lower() not in {
         "router",
         "local",
+        "exact",
         "auto",
     }:
         raise ValueError(
-            "LLM_TOKENIZER_MODE must be one of 'router', 'local', or 'auto'."
+            "LLM_TOKENIZER_MODE must be one of 'router', 'local', 'exact', or 'auto'."
         )
     if llm_config.is_openrouter:
         if not (llm_config.openrouter_base_url or "").strip():
             raise ValueError(
                 "OPENROUTER_BASE_URL must identify the OpenRouter API endpoint."
+            )
+    elif llm_config.is_grata:
+        if not (llm_config.grata_base_url or "").strip():
+            raise ValueError(
+                "GRATA_BASE_URL must identify the Grata House API endpoint."
             )
     elif not llm_config.base_url:
         raise ValueError(

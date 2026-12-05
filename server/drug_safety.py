@@ -926,7 +926,12 @@ def build_patient_context(records: List[Dict[str, Any]], reference_date: Optiona
             if age_years is None and meta.get("age_years") is not None:
                 age_years = meta.get("age_years")
         elif rtype == "drug_order":
-            if not _order_is_active(meta, reference_date):
+            if not _order_is_active(
+                meta,
+                reference_date,
+                order_date=rec.get("date"),
+                text=rec.get("text"),
+            ):
                 continue
             active_order_count += 1
             name = meta.get("drug_name") or meta.get("concept_name")
@@ -969,11 +974,75 @@ def build_patient_context(records: List[Dict[str, Any]], reference_date: Optiona
                                    mapped_active_order_count=mapped_active_order_count)
 
 
-def _order_is_active(meta: Dict[str, Any], reference_date: Optional[str]) -> bool:
-    if meta.get("date_stopped"):
+_DURATION_TEXT_RE = re.compile(
+    r"\bDuration:\s*(\d+(?:\.\d+)?)\s*(days?|weeks?|months?|years?)\b",
+    re.IGNORECASE,
+)
+
+
+def _finite_duration_expired(
+    meta: Dict[str, Any],
+    order_date: Optional[str],
+    text: Optional[str],
+    reference_date: Optional[str],
+) -> bool:
+    if not reference_date or not order_date:
         return False
-    expire = meta.get("auto_expire_date")
-    if expire and reference_date and expire < reference_date:
+    try:
+        ref_dt = date.fromisoformat(str(reference_date)[:10])
+        start_dt = date.fromisoformat(str(order_date)[:10])
+    except ValueError:
+        return False
+    raw_val = meta.get("duration")
+    raw_unit = str(meta.get("duration_units") or "").strip()
+    if raw_val is None or not raw_unit:
+        match = _DURATION_TEXT_RE.search(str(text or ""))
+        if not match:
+            return False
+        raw_val, raw_unit = match.group(1), match.group(2)
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return False
+    if val <= 0:
+        return False
+    unit_low = raw_unit.lower()
+    if unit_low.startswith("day"):
+        days = max(1, round(val))
+    elif unit_low.startswith("week"):
+        days = max(1, round(val * 7))
+    elif unit_low.startswith("month"):
+        days = max(1, round(val * 30.4375))
+    elif unit_low.startswith("year"):
+        days = max(1, round(val * 365.25))
+    else:
+        return False
+    return (start_dt + timedelta(days=days)) <= ref_dt
+
+
+def _order_is_active(
+    meta: Dict[str, Any],
+    reference_date: Optional[str],
+    *,
+    order_date: Optional[str] = None,
+    text: Optional[str] = None,
+) -> bool:
+    action = str((meta or {}).get("action") or "").strip().upper()
+    if action == "DISCONTINUE":
+        return False
+    if (meta or {}).get("date_stopped"):
+        return False
+    expire = (meta or {}).get("auto_expire_date")
+    if expire and reference_date and str(expire)[:10] <= str(reference_date)[:10]:
+        return False
+    low_text = str(text or "").lower()
+    if (
+        "action: discontinue" in low_text
+        or "no longer in force" in low_text
+        or ". stopped:" in low_text
+    ):
+        return False
+    if _finite_duration_expired(meta or {}, order_date, text, reference_date):
         return False
     return True
 

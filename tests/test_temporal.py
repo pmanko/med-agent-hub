@@ -716,11 +716,93 @@ def test_render_temporal_facts_default_profile_is_the_uncompacted_sidecar_verbat
 
 def test_render_temporal_facts_compact_profile_is_explicit_opt_in():
     facts = temporal.build_temporal_facts(_CHART, "2006-05-18")
+    full_rendered = temporal.render_temporal_facts(facts, profile="full")
     rendered = temporal.render_temporal_facts(facts, profile="compact")
     payload = _rendered_json_payload(rendered)
     assert payload == temporal.compact_temporal_facts_for_prompt(facts)
     assert "classes" not in payload["clinical_dates"][0]
+    assert payload["reference_date"] == "2006-05-18"
+    assert "windows" in payload and "past_6_months" in payload["windows"]
+    assert all("iso" in row and "date_id" not in row for row in payload["date_ledger"])
+    assert any(s["concept"] == "Weight" and "points" in s for s in payload["numeric_series"])
+    assert len(rendered) < len(full_rendered)
     assert payload != facts
+
+
+def test_medication_order_summary_computes_finite_duration_completion_and_avoids_cross_class_supersession():
+    from server import ddi_client, drug_safety
+
+    # 1. Adhiambo Simiyu (#631 ANC): all 7 pregnancy oral drug orders completed before 2026-11-26
+    anc_chart = (
+        "[26] (2026-07-27) Drug order: Sulfadoxine/pyrimethamine 500/25 mg tablet. Dose: 3 Tablet Oral Once daily. Duration: 1 Days. Quantity: 3 Tablet. Action: NEW\n"
+        "[46] (2026-06-29) Drug order: Sulfadoxine/pyrimethamine 500/25 mg tablet. Dose: 3 Tablet Oral Once daily. Duration: 1 Days. Quantity: 3 Tablet. Action: NEW\n"
+        "[83] (2026-03-23) Drug order: Mebendazole 500 mg tablet. Dose: 1 Tablet Oral Once daily. Duration: 1 Days. Quantity: 1 Tablet. Action: NEW\n"
+        "[100] (2026-02-23) Drug order: Ferrous fumarate/folic acid (IFAS) tablet. Dose: 1 Tablet Oral Once daily. Duration: 254 Days. Quantity: 30 Tablet. Action: NEW\n"
+    )
+    anc_facts = temporal.build_temporal_facts(anc_chart, "2026-11-26")
+    anc_meds = anc_facts["latest_medication_orders"]
+    assert anc_meds["active_or_ongoing_orders"] == []
+    ended_by_drug = {row["drug"]: row for row in anc_meds["completed_or_ended_orders"]}
+    assert ended_by_drug["Sulfadoxine/pyrimethamine 500/25 mg tablet"]["status"] == "completed"
+    assert ended_by_drug["Sulfadoxine/pyrimethamine 500/25 mg tablet"]["end_date"] == "2026-07-28"
+    assert ended_by_drug["Sulfadoxine/pyrimethamine 500/25 mg tablet"]["prior_order_dates"] == ["2026-06-29"]
+    assert ended_by_drug["Ferrous fumarate/folic acid (IFAS) tablet"]["end_date"] == "2026-11-04"
+
+    # 2. Edda Kesho (#631 CKD/DM): Metformin & Amlodipine remain ongoing alongside newer TAF/3TC/DTG,
+    #    while finite-duration TLD (2013 Days from 2019-07-03 -> 2025-01-05) is completed.
+    edda_chart = (
+        "[56] (2025-01-05) Drug order: Tenofovir alafenamide/lamivudine/dolutegravir 25/300/50 mg tablet. Dose: 1 Tablet Oral Once daily. Action: NEW\n"
+        "[70] (2024-12-28) Drug order: Metformin 500 mg tablet. Dose: 1 Tablet Oral Twice daily. Action: NEW\n"
+        "[165] (2020-04-08) Drug order: Amlodipine 5 mg tablet. Dose: 1 Tablet Oral Once daily. Action: NEW\n"
+        "[215] (2019-07-03) Drug order: Tenofovir/lamivudine/dolutegravir (TLD) 300/300/50 mg tablet. Dose: 1 Tablet Oral Once daily. Duration: 2013 Days. Action: NEW\n"
+    )
+    edda_facts = temporal.build_temporal_facts(edda_chart, "2026-11-26")
+    edda_meds = edda_facts["latest_medication_orders"]
+    assert "older_superseded_orders" not in edda_meds
+    active_drugs = {row["drug"] for row in edda_meds["active_or_ongoing_orders"]}
+    assert "Tenofovir alafenamide/lamivudine/dolutegravir 25/300/50 mg tablet" in active_drugs
+    assert "Metformin 500 mg tablet" in active_drugs
+    assert "Amlodipine 5 mg tablet" in active_drugs
+    ended_drugs = {row["drug"]: row for row in edda_meds["completed_or_ended_orders"]}
+    assert "Tenofovir/lamivudine/dolutegravir (TLD) 300/300/50 mg tablet" in ended_drugs
+    assert ended_drugs["Tenofovir/lamivudine/dolutegravir (TLD) 300/300/50 mg tablet"]["end_date"] == "2025-01-05"
+
+    # 3. Nevele Ngososei (#631 TB/HIV): 60-day RHZE completed on 2026-08-07 while TLD + DTG 50 mg (197d) + RH (123d) stay active
+    nevele_records = [
+        {
+            "resourceType": "drug_order",
+            "date": "2026-08-07",
+            "text": "(2026-08-07) Drug order: Rifampicin/isoniazid 150/75 mg tablet. Duration: 123 Days. Action: NEW",
+            "metadata": {"drug_name": "Rifampicin/isoniazid"},
+        },
+        {
+            "resourceType": "drug_order",
+            "date": "2026-06-08",
+            "text": "(2026-06-08) Drug order: Dolutegravir 50 mg tablet. Duration: 197 Days. Action: NEW",
+            "metadata": {"drug_name": "Dolutegravir"},
+        },
+        {
+            "resourceType": "drug_order",
+            "date": "2026-06-08",
+            "text": "(2026-06-08) Drug order: Rifampicin/isoniazid/pyrazinamide/ethambutol 150/75/400/275 mg tablet. Duration: 60 Days. Action: NEW",
+            "metadata": {"drug_name": "RHZE"},
+        },
+        {
+            "resourceType": "drug_order",
+            "date": "2026-02-09",
+            "text": "(2026-02-09) Drug order: Tenofovir/lamivudine/dolutegravir (TLD) 300/300/50 mg tablet. Action: NEW",
+            "metadata": {"drug_name": "TLD"},
+        },
+    ]
+    filtered = ddi_client._filter_active_order_records(nevele_records, "2026-11-26")
+    filtered_names = [r["metadata"]["drug_name"] for r in filtered]
+    assert filtered_names == ["Rifampicin/isoniazid", "Dolutegravir", "TLD"]
+    assert not drug_safety._order_is_active(
+        nevele_records[2]["metadata"],
+        "2026-11-26",
+        order_date="2026-06-08",
+        text=nevele_records[2]["text"],
+    )
 
 
 # ---- temporal gate ----------------------------------------------------------

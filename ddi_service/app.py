@@ -508,7 +508,19 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="OpenMRS DDI Service", version="1.0.0", lifespan=lifespan)
 
 
-def _order_is_active(meta: Mapping[str, Any], text: str, reference_date: Optional[str]) -> bool:
+_ORDER_DURATION_RE = re.compile(
+    r"\bDuration:\s*(\d+(?:\.\d+)?)\s*(days?|weeks?|months?|years?)\b",
+    re.IGNORECASE,
+)
+
+
+def _order_is_active(
+    meta: Mapping[str, Any],
+    text: str,
+    reference_date: Optional[str],
+    *,
+    order_date: Optional[str] = None,
+) -> bool:
     action = str(meta.get("action") or "").strip().upper()
     if action == "DISCONTINUE":
         return False
@@ -522,9 +534,48 @@ def _order_is_active(meta: Mapping[str, Any], text: str, reference_date: Optiona
                 return False
         else:
             return False
+    expire = str(meta.get("auto_expire_date") or "").strip()
+    if expire and reference_date:
+        try:
+            if date.fromisoformat(expire[:10]) <= date.fromisoformat(reference_date[:10]):
+                return False
+        except ValueError:
+            pass
     lower = text.lower()
-    if "no longer in force" in lower or ". stopped:" in lower:
+    if (
+        "action: discontinue" in lower
+        or "no longer in force" in lower
+        or ". stopped:" in lower
+    ):
         return False
+    if reference_date and order_date:
+        raw_val = meta.get("duration")
+        raw_unit = str(meta.get("duration_units") or "").strip()
+        if raw_val is None or not raw_unit:
+            match = _ORDER_DURATION_RE.search(text)
+            if match:
+                raw_val, raw_unit = match.group(1), match.group(2)
+        if raw_val is not None and raw_unit:
+            try:
+                ref_dt = date.fromisoformat(reference_date[:10])
+                start_dt = date.fromisoformat(str(order_date)[:10])
+                val = float(raw_val)
+                if val > 0:
+                    ulow = raw_unit.lower()
+                    if ulow.startswith("day"):
+                        days = max(1, round(val))
+                    elif ulow.startswith("week"):
+                        days = max(1, round(val * 7))
+                    elif ulow.startswith("month"):
+                        days = max(1, round(val * 30.4375))
+                    elif ulow.startswith("year"):
+                        days = max(1, round(val * 365.25))
+                    else:
+                        days = 0
+                    if days and (start_dt.toordinal() + days) <= ref_dt.toordinal():
+                        return False
+            except (TypeError, ValueError):
+                pass
     return True
 
 
@@ -722,7 +773,9 @@ def prepare(req: PrepareRequest) -> Dict[str, Any]:
             if age_years is None and meta.get("age_years") is not None:
                 age_years = meta.get("age_years")
         elif rtype == "drug_order":
-            if not _order_is_active(meta, text, req.reference_date):
+            if not _order_is_active(
+                meta, text, req.reference_date, order_date=rec.get("date")
+            ):
                 continue
             order_idx += 1
             active_order_count += 1

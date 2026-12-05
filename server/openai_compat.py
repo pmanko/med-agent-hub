@@ -22,6 +22,7 @@ from .config import llm_config
 from .context_sources import ContextSourceError
 from .engine import ExecutionRequest, drain_profile, execute_profile
 from .levels_loader import (
+    GRATA_MODEL_MAP,
     OPENROUTER_MODEL_MAP,
     ModelNotFoundError,
     Profile,
@@ -174,6 +175,12 @@ def _cfg_is_openrouter(cfg: Any) -> bool:
     return str(getattr(cfg, "provider", "") or "").strip().lower() == "openrouter"
 
 
+def _cfg_is_grata(cfg: Any) -> bool:
+    if hasattr(cfg, "is_grata"):
+        return bool(cfg.is_grata)
+    return str(getattr(cfg, "provider", "") or "").strip().lower() == "grata"
+
+
 def _served_backend_model_metadata() -> Optional[Dict[str, Dict[str, Any]]]:
     """Return the router catalog's per-model metadata, or ``None`` when discovery itself fails."""
     headers = {}
@@ -221,30 +228,37 @@ def _backend_discovery_metadata() -> Dict[str, str]:
 def list_models() -> Dict[str, Any]:
     created = int(time.time())
     is_openrouter = _cfg_is_openrouter(llm_config)
+    is_grata = _cfg_is_grata(llm_config)
     provider_name = str(getattr(llm_config, "provider", "openai-compatible"))
     model_map_raw = str(getattr(llm_config, "model_map_raw", "") or "")
 
-    backend_models = None if is_openrouter else _served_backend_model_metadata()
+    backend_models = (
+        None if (is_openrouter or is_grata) else _served_backend_model_metadata()
+    )
     backend_reachable = backend_models is not None
     advertised = set(backend_models) if backend_models else set()
     backend = _backend_discovery_metadata()
 
     explicit_map = parse_model_map(model_map_raw)
     data = []
-    if is_openrouter:
-        openrouter_configured = bool(_cfg_effective_api_key(llm_config))
-        backend_reachable = openrouter_configured
+    if is_openrouter or is_grata:
+        remote_configured = bool(_cfg_effective_api_key(llm_config))
+        backend_reachable = remote_configured
         advertised = set()
-        for model_id in sorted(set(OPENROUTER_MODEL_MAP) | set(explicit_map)):
+        catalog_map = GRATA_MODEL_MAP if is_grata else OPENROUTER_MODEL_MAP
+        missing_key_reason = (
+            "grata_api_key_not_configured"
+            if is_grata
+            else "openrouter_api_key_not_configured"
+        )
+        for model_id in sorted(set(catalog_map) | set(explicit_map)):
             resolved = resolve_backend_model(
                 model_id,
                 provider=provider_name,
                 model_map_raw=model_map_raw,
             )
-            available = openrouter_configured and bool(resolved)
-            unavailable_reasons = (
-                () if available else ("openrouter_api_key_not_configured",)
-            )
+            available = remote_configured and bool(resolved)
+            unavailable_reasons = () if available else (missing_key_reason,)
             data.append(
                 {
                     "id": model_id,
@@ -500,11 +514,12 @@ def _is_known_backing_model(model_id: str) -> bool:
         return False
     model_map_raw = str(getattr(llm_config, "model_map_raw", "") or "")
     is_openrouter = _cfg_is_openrouter(llm_config)
-    if is_openrouter and "/" in clean:
+    is_grata = _cfg_is_grata(llm_config)
+    if (is_openrouter or is_grata) and "/" in clean:
         return True
     if clean in known_model_aliases(model_map_raw):
         return True
-    if not is_openrouter:
+    if not is_openrouter and not is_grata:
         served = _served_backend_models()
         if served and clean in served:
             return True
