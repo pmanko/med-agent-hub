@@ -1801,6 +1801,11 @@ async def _prepare_chat_payload(
             payload["repeat_penalty"] = repeat_penalty
         if dry_multiplier is not None:
             payload["dry_multiplier"] = dry_multiplier
+    elif is_litellm_or_ollama and repeat_penalty is not None:
+        # Ollama and LiteLLM ollama_chat natively support repeat_penalty (preventing
+        # structured-output repetition loops inside table blocks), while dry_multiplier
+        # remains llama.cpp-only.
+        payload["repeat_penalty"] = repeat_penalty
     ollama_num_ctx = int(getattr(llm_config, "ollama_num_ctx", 0) or 0)
     if ollama_num_ctx > 0 and is_litellm_or_ollama:
         payload["num_ctx"] = ollama_num_ctx
@@ -2354,6 +2359,25 @@ def _is_substantive_answer(text: Optional[str]) -> bool:
 
 
 _COMPACT_CITATIONS_RE = re.compile(r"\[(\d+(?:\s*[,/]\s*\d+)+)\]")
+_CITATIONS_ARRAY_PREFIX_RE = re.compile(r'"citations"\s*:\s*\[([^\]]*)\]')
+
+
+def _salvage_truncated_answer_envelope(cleaned_raw: str) -> Optional[Dict[str, Any]]:
+    """Salvage a completed top-level ``"answer"`` string when trailing ``blocks`` truncate at max_tokens."""
+    if not cleaned_raw:
+        return None
+    extractor = _AnswerJsonDeltaExtractor()
+    answer = extractor.feed(cleaned_raw)
+    if extractor._state != "done" or not _is_substantive_answer(answer):
+        return None
+    citations: List[int] = []
+    cit_match = _CITATIONS_ARRAY_PREFIX_RE.search(cleaned_raw)
+    if cit_match:
+        for num in re.findall(r"\b\d+\b", cit_match.group(1)):
+            val = int(num)
+            if val not in citations:
+                citations.append(val)
+    return {"answer": answer, "citations": citations, "blocks": []}
 
 
 def _normalize_envelope(raw: str) -> str:
@@ -2377,7 +2401,14 @@ def _normalize_envelope(raw: str) -> str:
     try:
         env = json.loads(cleaned_raw)
     except (json.JSONDecodeError, TypeError):
-        return raw
+        salvaged = _salvage_truncated_answer_envelope(cleaned_raw)
+        if salvaged is None:
+            return raw
+        logger.warning(
+            "salvaged completed answer (%d chars) from envelope with truncated trailing fields",
+            len(salvaged["answer"]),
+        )
+        env = salvaged
     if not isinstance(env, dict):
         return raw
     ans = env.get("answer")
@@ -4242,6 +4273,7 @@ async def _ensure_substantive_answer(
     # with RED confidence. Mirrors harness runner._row_is_good so the hub never ships what resume re-runs.
     if not _is_substantive_answer(answer_text):
         for i in range(max(1, max_loops)):
+            retry_temp = max(synth_temperature, 0.4 + 0.1 * i)
             attempt_text, attempt_cit, attempt_blk = await _synthesize_answer(
                 client,
                 synth_model,
@@ -4249,7 +4281,7 @@ async def _ensure_substantive_answer(
                 answer_instruction,
                 gathered,
                 response_format=response_format,
-                temperature=synth_temperature,
+                temperature=retry_temp,
                 max_tokens=max_tokens,
                 repeat_penalty=synth_repeat_penalty,
                 dry=synth_dry,

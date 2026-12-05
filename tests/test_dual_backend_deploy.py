@@ -268,7 +268,7 @@ def test_ollama_upstream_model_sets_reasoning_effort_none_and_omits_llama_penalt
     assert captured["json"]["model"] == "ollama/gemma4:12b"
     assert captured["json"]["reasoning_effort"] == "none"
     assert captured["json"]["num_ctx"] == 65536
-    assert "repeat_penalty" not in captured["json"]
+    assert captured["json"]["repeat_penalty"] == 1.15
     assert "dry_multiplier" not in captured["json"]
 
 
@@ -467,3 +467,23 @@ def test_medgemma15_unused94_and_think_blocks_stripped_in_streaming_and_envelope
         team._message_text({"content": "<unused94>thought\nplan<unused95>Clean text"})
         == "Clean text"
     )
+
+
+def test_normalize_envelope_salvages_completed_answer_when_blocks_truncate():
+    import json as _json
+
+    truncated_blocks = (
+        '{"answer": "Weight increased from 58 kg [12] to 64 kg [45].", '
+        '"citations": [12, 45, 99], '
+        '"blocks": [{"kind": "table", "title": "Weights", "columns": [], "rows": [{"cells": {"v": {"text": "58'
+    )
+    salvaged = _json.loads(team._normalize_envelope(truncated_blocks))
+    assert salvaged["answer"] == "Weight increased from 58 kg [12] to 64 kg [45]."
+    assert salvaged["citations"] == [12, 45, 99]
+    assert salvaged["blocks"] == []
+
+    # Never salvage an unclosed/truncated answer string
+    truncated_answer = '{"answer": "Weight increased from 58 kg [12] to '
+    assert team._normalize_envelope(truncated_answer) == truncated_answer
+    assert team._answer_fields(team._normalize_envelope(truncated_answer)) == ("", [], [])
+
