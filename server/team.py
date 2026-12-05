@@ -1946,6 +1946,29 @@ async def _chat(
 _DEFAULT_CHAT = _chat
 
 
+_INLINE_THOUGHT_BLOCK_RE = re.compile(
+    r"(?:<unused94>.*?<unused95>|<think>.*?</think>)\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_inline_thought_blocks(text: str) -> str:
+    """Strip Gemma 3 / MedGemma 1.5 ``<unused94>...<unused95>`` and ``<think>...</think>`` blocks."""
+    if not text:
+        return ""
+    lower = text.lower()
+    if "<unused94>" not in lower and "<think>" not in lower:
+        return text
+    cleaned = _INLINE_THOUGHT_BLOCK_RE.sub("", text)
+    for open_tag in ("<unused94>", "<think>"):
+        idx = cleaned.lower().find(open_tag)
+        if idx >= 0:
+            brace = cleaned.find("{", idx)
+            if brace > idx:
+                cleaned = cleaned[:idx] + cleaned[brace:]
+    return cleaned
+
+
 class _AnswerJsonDeltaExtractor:
     """Incrementally extract decoded characters of the top-level JSON ``"answer"`` string field."""
 
@@ -1961,6 +1984,7 @@ class _AnswerJsonDeltaExtractor:
         self._unicode_buf = ""
         self._current_string = ""
         self._last_key: Optional[str] = None
+        self._pre_json_buf = ""
 
     def _decode_char(self, ch: str) -> Optional[str]:
         if self._unicode_remaining > 0:
@@ -1999,6 +2023,31 @@ class _AnswerJsonDeltaExtractor:
     def feed(self, chunk: str) -> str:
         if not chunk or self._state == "done":
             return ""
+        if self._depth == 0 and not self._in_string:
+            combined = self._pre_json_buf + chunk
+            stripped_lead = combined.lstrip()
+            if not stripped_lead:
+                self._pre_json_buf = ""
+                return ""
+            if stripped_lead.startswith("<"):
+                cleaned = _INLINE_THOUGHT_BLOCK_RE.sub("", combined)
+                lead = cleaned.lstrip()
+                low_lead = lead.lower()
+                if any(
+                    tag.startswith(low_lead) or low_lead.startswith(tag)
+                    for tag in ("<unused94>", "<think>")
+                ):
+                    self._pre_json_buf = cleaned
+                    return ""
+                brace_idx = cleaned.find("{")
+                if brace_idx < 0:
+                    self._pre_json_buf = cleaned
+                    return ""
+                chunk = cleaned[brace_idx:]
+                self._pre_json_buf = ""
+            else:
+                self._pre_json_buf = ""
+                chunk = combined
         out: List[str] = []
         for ch in chunk:
             if self._state == "in_answer":
@@ -2226,8 +2275,11 @@ async def _stream_chat_chunks(
 
 def _message_text(msg: Dict[str, Any]) -> str:
     """Read assistant text from standard or reasoning-content backend responses."""
-    return (msg.get("content") or "").strip() or (
-        msg.get("reasoning_content") or ""
+    content = _strip_inline_thought_blocks(str(msg.get("content") or "")).strip()
+    if content:
+        return content
+    return _strip_inline_thought_blocks(
+        str(msg.get("reasoning_content") or "")
     ).strip()
 
 
@@ -2312,14 +2364,25 @@ def _normalize_envelope(raw: str) -> str:
     inline [N] chart-record markers into ``citations`` so the count is not lost when the model
     cites in prose but leaves the array empty. Returns `raw` unchanged if it is not parseable JSON.
     """
+    cleaned_raw = _strip_inline_thought_blocks(str(raw or "")).strip()
+    if cleaned_raw.startswith("```"):
+        fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned_raw, re.S)
+        if fence_match:
+            cleaned_raw = fence_match.group(1).strip()
+    if not cleaned_raw.startswith("{"):
+        first_brace = cleaned_raw.find("{")
+        last_brace = cleaned_raw.rfind("}")
+        if 0 <= first_brace < last_brace:
+            cleaned_raw = cleaned_raw[first_brace : last_brace + 1]
     try:
-        env = json.loads(raw)
+        env = json.loads(cleaned_raw)
     except (json.JSONDecodeError, TypeError):
         return raw
     if not isinstance(env, dict):
         return raw
     ans = env.get("answer")
     if isinstance(ans, str):
+        ans = _strip_inline_thought_blocks(ans)
         # Small synths mis-escape the section line breaks as RUNS of backslashes
         # ("**Answer**\\\\\\: text" / "**Answer**\\\\<newline>This"); collapse a run (+ an
         # optional trailing colon) to one newline, then the single literal \n, then tidy.

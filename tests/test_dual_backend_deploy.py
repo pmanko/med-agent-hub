@@ -446,3 +446,24 @@ def test_grata_house_1_provider_readiness(monkeypatch):
     assert captured["url"] == "https://api.grata.example/v1/chat/completions"
     assert captured["json"]["model"] == "house-1.0-pro"
     assert captured["headers"]["Authorization"] == "Bearer grata-test-key"
+
+
+def test_medgemma15_unused94_and_think_blocks_stripped_in_streaming_and_envelope():
+    import json as _json
+
+    raw = (
+        '<unused94>thought\nThe user wants {"answer": "draft"} checked.\n<unused95>\n'
+        '{"answer": "Weight was 64 kg [1].", "citations": [], "blocks": []}'
+    )
+    extractor = team._AnswerJsonDeltaExtractor()
+    chunks = [raw[:18], raw[18:55], raw[55:85], raw[85:]]
+    streamed = "".join(extractor.feed(c) for c in chunks)
+    assert streamed == "Weight was 64 kg [1]."
+
+    normalized = _json.loads(team._normalize_envelope(raw))
+    assert normalized["answer"] == "Weight was 64 kg [1]."
+    assert normalized["citations"] == [1]
+    assert (
+        team._message_text({"content": "<unused94>thought\nplan<unused95>Clean text"})
+        == "Clean text"
+    )
