@@ -1763,6 +1763,16 @@ def _without_json_schema_payload(
     return retry_payload
 
 
+_OPENROUTER_MANDATORY_REASONING_PREFIXES: Tuple[str, ...] = (
+    "anthropic/claude-",
+    "google/gemini-4-",
+    "google/gemini-3",
+    "openai/o",
+    "openai/gpt-5",
+    "openai/gpt-6",
+)
+
+
 async def _prepare_chat_payload(
     model: str,
     upstream_model: str,
@@ -1815,7 +1825,17 @@ async def _prepare_chat_payload(
         and reasoning_effort
         and reasoning_effort not in {"auto", "default"}
     ):
-        payload["reasoning_effort"] = reasoning_effort
+        effective_effort = reasoning_effort
+        if (
+            llm_config.is_openrouter
+            and effective_effort == "none"
+            and str(upstream_model or "")
+            .strip()
+            .lower()
+            .startswith(_OPENROUTER_MANDATORY_REASONING_PREFIXES)
+        ):
+            effective_effort = "minimal"
+        payload["reasoning_effort"] = effective_effort
 
     budget = _CHAT_BUDGET.get()
     if budget is not None:
@@ -1912,15 +1932,17 @@ async def _chat(
         if resp.status_code == 400 and (
             llm_config.is_openrouter or getattr(llm_config, "is_grata", False)
         ):
-            retry_payload = _without_json_schema_payload(payload)
-            if retry_payload is None and "reasoning_effort" in payload:
-                retry_payload = {
+            err_lower = resp.text[:400].lower()
+            if "reasoning" in err_lower and "reasoning_effort" in payload:
+                retry_payload: Optional[Dict[str, Any]] = {
                     k: v for k, v in payload.items() if k != "reasoning_effort"
                 }
-            elif retry_payload is not None and "reasoning_effort" in retry_payload:
-                err_lower = resp.text[:400].lower()
-                if "reasoning" in err_lower:
-                    retry_payload.pop("reasoning_effort", None)
+            else:
+                retry_payload = _without_json_schema_payload(payload)
+                if retry_payload is None and "reasoning_effort" in payload:
+                    retry_payload = {
+                        k: v for k, v in payload.items() if k != "reasoning_effort"
+                    }
             if retry_payload is not None:
                 logger.warning(
                     "remote provider rejected payload for %s (%s); retrying compatible fallback",
@@ -2195,19 +2217,23 @@ async def _stream_chat_chunks(
                         and not fallback_attempted
                     ):
                         body_str = body_bytes.decode("utf-8", errors="replace")
-                        retry_payload = _without_json_schema_payload(active_payload)
-                        if retry_payload is None and "reasoning_effort" in active_payload:
-                            retry_payload = {
+                        if (
+                            "reasoning" in body_str[:400].lower()
+                            and "reasoning_effort" in active_payload
+                        ):
+                            retry_payload: Optional[Dict[str, Any]] = {
                                 k: v
                                 for k, v in active_payload.items()
                                 if k != "reasoning_effort"
                             }
-                        elif (
-                            retry_payload is not None
-                            and "reasoning_effort" in retry_payload
-                            and "reasoning" in body_str[:400].lower()
-                        ):
-                            retry_payload.pop("reasoning_effort", None)
+                        else:
+                            retry_payload = _without_json_schema_payload(active_payload)
+                            if retry_payload is None and "reasoning_effort" in active_payload:
+                                retry_payload = {
+                                    k: v
+                                    for k, v in active_payload.items()
+                                    if k != "reasoning_effort"
+                                }
                         if retry_payload is not None:
                             fallback_attempted = True
                             retry_payload["stream"] = True

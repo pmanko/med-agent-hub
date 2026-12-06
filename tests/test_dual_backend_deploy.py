@@ -487,3 +487,41 @@ def test_normalize_envelope_salvages_completed_answer_when_blocks_truncate():
     assert team._normalize_envelope(truncated_answer) == truncated_answer
     assert team._answer_fields(team._normalize_envelope(truncated_answer)) == ("", [], [])
 
+
+def test_openrouter_mandatory_reasoning_models_clamp_none_to_minimal(monkeypatch):
+    cfg = config.LLMConfig(
+        provider="openrouter",
+        openrouter_base_url="https://openrouter.example/api/v1",
+        openrouter_api_key="or-test-key",
+    )
+    _set_llm_config(monkeypatch, cfg)
+    seen = []
+
+    class FakeClient:
+        async def post(self, url, *, json=None, headers=None, timeout=None):
+            seen.append((json["model"], json.get("reasoning_effort")))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": '{"answer":"ok"}'}}
+                    ]
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    for alias in ("claude-sonnet-5.5", "claude-opus-5.5", "gemini-4-hydrogen"):
+        asyncio.run(
+            team._chat(
+                FakeClient(),
+                alias,
+                [{"role": "user", "content": "Q1"}],
+            )
+        )
+    assert seen == [
+        ("anthropic/claude-sonnet-5.5", "minimal"),
+        ("anthropic/claude-opus-5.5", "minimal"),
+        ("google/gemini-4-hydrogen", "minimal"),
+    ]
+
+

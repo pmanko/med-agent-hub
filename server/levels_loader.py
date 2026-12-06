@@ -292,6 +292,10 @@ OPENROUTER_MODEL_MAP: Dict[str, str] = {
     "mistral-nemo-12b": "mistralai/mistral-nemo",
     "granite-3.3-8b": "ibm-granite/granite-3.3-8b-instruct",
     "lfm2-8b-a1b": "liquid/lfm-7b",
+    "claude-sonnet-5.5": "anthropic/claude-sonnet-5.5",
+    "claude-opus-5.5": "anthropic/claude-opus-5.5",
+    "gemini-4-hydrogen": "google/gemini-4-hydrogen",
+    "gemini-hydrogen": "google/gemini-4-hydrogen",
 }
 
 
