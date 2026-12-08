@@ -36,7 +36,7 @@ from .querystore_client import (
 )
 from .ranked_candidates import resolve_ranked_hits_with_retry
 
-CHART_MARKER = "Patient records (most recent first):"
+from med_agent_core.context_selection import CHART_MARKER
 _CHART_LINE = re.compile(r"^\[(\d+)]\s*(.*)$")
 _DATE_PREFIX = re.compile(r"^\((\d{4}-\d{2}-\d{2})\)\s*")
 _NON_PATIENT_TEXT_RE = re.compile(

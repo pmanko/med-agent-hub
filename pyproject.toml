@@ -37,7 +37,7 @@ build-backend = "poetry.core.masonry.api"
 # package-mode = false means the project itself is never installed; tests import
 # the repo-root `server` package, so pytest must put the root on sys.path itself
 # (otherwise only `python -m pytest` from the root works).
-pythonpath = ["."]
+pythonpath = [".", "packages/med-agent-core/src", "packages/med-agent-runtime/src"]
 testpaths = ["tests"]
 
 [tool.black]

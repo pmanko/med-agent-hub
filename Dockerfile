@@ -17,8 +17,10 @@ RUN python -m venv $POETRY_VENV \
 ENV PATH="${PATH}:${POETRY_VENV}/bin"
 
 COPY pyproject.toml poetry.lock ./
+COPY packages/ ./packages/
 RUN poetry export -f requirements.txt --output requirements.txt --without-hashes \
     && pip install --user --no-cache-dir -r requirements.txt \
+    && pip install --user --no-cache-dir --no-deps ./packages/med-agent-core ./packages/med-agent-runtime \
     && PYTHONPATH=/root/.local/lib/python3.11/site-packages TIKTOKEN_CACHE_DIR=/tiktoken_cache \
        python -c "import tiktoken; tiktoken.get_encoding('o200k_base'); tiktoken.get_encoding('cl100k_base')"
 
