@@ -295,14 +295,14 @@ def _format_answer_validation(
     gate_checks = [
         c
         for c in ((gate_result or {}).get("checks") or [])
-        if str(c.get("status") or "") == "fail"
+        if str(c.get("status") or "") in {"fail", "warn"}
     ]
     issues = list((gate_result or {}).get("issues") or []) + gate_checks + list(block_issues or [])
     failing = [i for i in issues if str(i.get("severity") or i.get("status") or "") in {"block", "fail"}]
     if failing:
         reason = str(failing[0].get("reason") or "Deterministic temporal or table check failed.")
         return {
-            "status": "flagged",
+            "status": "needs_review",
             "label": "Needs review",
             "summary": reason,
             "issues": issues,
@@ -456,6 +456,11 @@ async def execute_clinical_turn(
             "excludedRecordCount": assembled.excluded_record_count,
         },
     }
+    if gate_result is not None:
+        envelope["temporalGate"] = gate_result
+    wire_warnings = list((assembled.safety_wire or {}).get("warnings") or [])
+    if wire_warnings:
+        envelope["safetyWarnings"] = wire_warnings
     if plan.indepth:
         envelope["inDepth"] = {"status": "pending", "answer": ""}
 
@@ -487,7 +492,7 @@ async def execute_clinical_turn(
             verdict_ok, review_errors, review_summary = _parse_review_verdict(review_raw)
             envelope["answerValidation"]["reviewSummary"] = review_summary
             if verdict_ok is False or review_errors:
-                envelope["answerValidation"]["status"] = "flagged"
+                envelope["answerValidation"]["status"] = "needs_review"
                 envelope["answerValidation"]["label"] = "Needs review"
                 envelope["answerValidation"]["summary"] = review_summary
                 existing_issues = list(envelope["answerValidation"].get("issues") or [])
