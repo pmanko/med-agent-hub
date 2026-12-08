@@ -281,3 +281,66 @@ def test_openmrs_wire_safety_warnings_temporal_gate_and_needs_review() -> None:
     assert by_name["done"]["safetyWarnings"] == wire["warnings"]
     assert "temporalGate" in by_name["done"]
     assert by_name["done"]["answerValidation"]["status"] == "needs_review"
+
+    # Non-blocking temporal gate downgrades date mismatch to warn without triggering needs_review
+    class _DateMismatchSouthbound:
+        async def stream_chunks(self, **_kwargs):
+            yield (
+                "content",
+                json.dumps(
+                    {
+                        "answer": "Last visit was 2026-06-01 [1].",
+                        "citations": [1],
+                        "blocks": [],
+                    }
+                ),
+            )
+
+        async def complete(self, **_kwargs) -> str:
+            return json.dumps({"answer_ok": True, "errors": []})
+
+    nonblocking_events = asyncio.run(
+        (
+            lambda: _collect(
+                execute_clinical_turn(
+                    model_name="gemma-4-12b",
+                    plan=CompiledExecutionPlan(
+                        model_alias="gemma-4-12b",
+                        resolved_backend_model="gemma-4-12b",
+                        mode="fast",
+                        staged=False,
+                        indepth=False,
+                        review_pass=False,
+                        temporal_check="enforce",
+                    ),
+                    assembled=_Turn(
+                        question="When was the last visit?",
+                        messages=[{"role": "user", "content": "When was the last visit?"}],
+                        mappings=assembled.mappings,
+                        temporal_facts={
+                            "reference_date": "2026-11-26",
+                            "date_ledger": ["2026-11-01"],
+                            "last_visit": "2026-11-01",
+                        },
+                        safety_status="checked",
+                        safety_wire=wire,
+                    ),
+                    southbound=_DateMismatchSouthbound(),  # type: ignore[arg-type]
+                )
+            )
+        )()
+    )
+    nb_by_name = {name: payload for name, payload in nonblocking_events}
+    assert nb_by_name["done"]["temporalGate"]["status"] == "warn"
+    assert nb_by_name["done"]["temporalGate"]["applied"] == "none"
+    assert nb_by_name["done"]["answerValidation"]["status"] == "checked"
+    assert any(
+        i.get("status") == "warn" for i in nb_by_name["done"]["answerValidation"]["issues"]
+    )
+
+
+async def _collect(gen):
+    out = []
+    async for item in gen:
+        out.append(item)
+    return out
