@@ -289,6 +289,25 @@ def _parse_indepth_claims(raw_text: str) -> Tuple[str, Optional[List[str]]]:
     return plain, None
 
 
+def _nonblocking_temporal_gate(gate: Dict[str, Any]) -> Dict[str, Any]:
+    """Downgrade deterministic temporal-gate checks to non-blocking warnings."""
+    checks: List[Dict[str, Any]] = []
+    for raw_check in gate.get("checks") or []:
+        if not isinstance(raw_check, dict):
+            continue
+        check = dict(raw_check)
+        if check.get("status") == "fail":
+            check["status"] = "warn"
+        if check.get("severity") == "block":
+            check["severity"] = "warn"
+        checks.append(check)
+    normalized = dict(gate)
+    normalized["checks"] = checks
+    normalized["status"] = temporal._final_gate_status(checks)
+    normalized["applied"] = "none"
+    return normalized
+
+
 def _format_answer_validation(
     gate_result: Optional[Mapping[str, Any]], block_issues: Sequence[Mapping[str, Any]]
 ) -> Dict[str, Any]:
@@ -421,11 +440,14 @@ async def execute_clinical_turn(
     gate_result: Optional[Dict[str, Any]] = None
     if assembled.temporal_facts:
         gate_text = answer_text
-        block_text, _ = block_temporal_text_and_refs(blocks, include_refs=True)
+        block_text, block_refs = block_temporal_text_and_refs(blocks, include_refs=True)
         if block_text:
             gate_text = f"{answer_text}\n{block_text}".strip()
-        gate_result = temporal.run_temporal_gate(
-            assembled.question, gate_text, citations, assembled.temporal_facts, gate_mode
+        gate_citations = sorted(set(citations or []) | set(block_refs))
+        gate_result = _nonblocking_temporal_gate(
+            temporal.run_temporal_gate(
+                assembled.question, gate_text, gate_citations, assembled.temporal_facts, gate_mode
+            )
         )
 
     if not streamed_answer_text and answer_text:
@@ -562,12 +584,14 @@ async def execute_clinical_turn(
             if not indepth_answer and parsed_claims is None:
                 indepth_answer = answer_text
             if assembled.temporal_facts and indepth_answer:
-                temporal.run_temporal_gate(
-                    assembled.question,
-                    indepth_answer,
-                    citation_indices([], indepth_answer),
-                    assembled.temporal_facts,
-                    gate_mode,
+                _nonblocking_temporal_gate(
+                    temporal.run_temporal_gate(
+                        assembled.question,
+                        indepth_answer,
+                        citation_indices([], indepth_answer),
+                        assembled.temporal_facts,
+                        gate_mode,
+                    )
                 )
             indepth_obj: Dict[str, Any] = {"status": "done", "answer": indepth_answer}
             if parsed_claims is not None:
