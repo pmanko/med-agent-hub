@@ -164,9 +164,28 @@ def test_med_agent_runtime_components() -> None:
 
 
 def test_openmrs_wire_safety_warnings_temporal_gate_and_needs_review() -> None:
+    from dataclasses import dataclass, field
+    import json
+
     from med_agent_core.ports import SafetyCheckOutcome, SafetyWarningItem
-    from med_agent_runtime.pipeline import TurnContext, execute_clinical_turn
+    from med_agent_runtime.pipeline import execute_clinical_turn
     from med_agent_runtime.profiles import CompiledExecutionPlan
+
+    @dataclass
+    class _Turn:
+        question: str
+        messages: list
+        mappings: list
+        temporal_facts: dict
+        safety_status: str
+        safety_wire: dict
+        patient_uuid: str = "pat-1"
+        reference_date: str = "2026-11-26"
+        chart_text: str = "[1] Drug order: Rifampicin and TLD"
+        compact_temporal_text: str = ""
+        selected_records: list = field(default_factory=list)
+        excluded_record_count: int = 0
+        knowledge_lines: list = field(default_factory=list)
 
     warn = SafetyWarningItem(
         severity="major",
@@ -217,9 +236,7 @@ def test_openmrs_wire_safety_warnings_temporal_gate_and_needs_review() -> None:
                 }
             )
 
-    import json
-
-    assembled = TurnContext(
+    assembled = _Turn(
         question="What HIV and TB meds is the patient taking?",
         messages=[{"role": "user", "content": "What HIV and TB meds is the patient taking?"}],
         mappings=[
@@ -252,6 +269,7 @@ def test_openmrs_wire_safety_warnings_temporal_gate_and_needs_review() -> None:
             plan=plan,
             assembled=assembled,
             southbound=_FakeSouthbound(),  # type: ignore[arg-type]
+            prompt_loader_fn=lambda _n: "Review prompt",
         ):
             events.append((ev_name, payload))
         return events
