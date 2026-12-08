@@ -14,8 +14,10 @@ from typing import Any, Optional
 
 import httpx
 
+from med_agent_core.ports import InconsistentSnapshotError as _CoreInconsistentSnapshotError
 
-class InconsistentSnapshotError(ValueError):
+
+class InconsistentSnapshotError(_CoreInconsistentSnapshotError):
     """A chart mutated mid-pagination: pages within one acquisition disagreed on snapshot id.
 
     Distinct from other malformed-response failures because it is the one condition

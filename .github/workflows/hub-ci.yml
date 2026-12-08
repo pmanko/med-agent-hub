@@ -30,8 +30,14 @@ jobs:
       - name: Install Poetry
         run: pip install "poetry==1.8.3"
 
-      - name: Install dependencies (locked)
-        run: poetry install --with dev --no-interaction
+      - name: Verify pure-stdlib med-agent-core import (python -S)
+        run: |
+          PYTHONPATH=packages/med-agent-core/src python -S -c "import sys, med_agent_core; assert 'site' not in sys.modules; print(med_agent_core.__version__)"
+
+      - name: Install dependencies (locked) and workspace packages
+        run: |
+          poetry install --with dev --no-interaction
+          poetry run pip install --no-deps -e packages/med-agent-core -e packages/med-agent-runtime
 
       - name: Run tests
         run: poetry run pytest -q tests/
