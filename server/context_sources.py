@@ -24,7 +24,7 @@ from typing import (
 
 import httpx
 
-from . import kb, model_provisioner, terminology
+from . import kb, model_provisioner, terminology, tokenizers_registry
 from .chart_serializer import render_chart
 from .config import llm_config, querystore_config
 from .levels_loader import resolve_backend_model
@@ -39,6 +39,20 @@ from .ranked_candidates import resolve_ranked_hits_with_retry
 CHART_MARKER = "Patient records (most recent first):"
 _CHART_LINE = re.compile(r"^\[(\d+)]\s*(.*)$")
 _DATE_PREFIX = re.compile(r"^\((\d{4}-\d{2}-\d{2})\)\s*")
+_NON_PATIENT_TEXT_RE = re.compile(
+    r"^(?:KnowledgeReference\b|Drug reference\b|Safety finding\b|Active drug order:)",
+    re.IGNORECASE,
+)
+_SUPPLEMENTAL_RESOURCE_TYPES = frozenset(
+    {
+        "knowledgereference",
+        "drugreference",
+        "drug_reference",
+        "safety_finding",
+        "drug_class_note",
+    }
+)
+_SUPPLEMENTAL_SOURCES = frozenset({"knowledge-base", "drug-safety"})
 _QUERY_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-_.:/][A-Za-z0-9]+)*")
 _QUOTED = re.compile(r'["“]([^"”]+)["”]')
 _CITATION_TOKEN = re.compile(r"(?<!\w)\[\d+\](?!\w)")
@@ -127,6 +141,31 @@ def _is_mandatory_safety_record(
         return True
     body = _DATE_PREFIX.sub("", text).lstrip()
     return body.lower().startswith("allergy:")
+
+
+def _is_supplemental_record(record: "EvidenceRecord") -> bool:
+    if record.resource_type.lower() in _SUPPLEMENTAL_RESOURCE_TYPES:
+        return True
+    if record.source.lower() in _SUPPLEMENTAL_SOURCES:
+        return True
+    if record.metadata.get("group") == "reference":
+        return True
+    body = _DATE_PREFIX.sub("", record.text).lstrip()
+    return bool(_NON_PATIENT_TEXT_RE.match(body))
+
+
+class _RenderedChartText(str):
+    """Rendered chart string carrying whether all patient records were retained."""
+
+    patient_complete: Optional[bool] = None
+
+
+def _tag_chart_text(text: str, patient_complete: bool) -> str:
+    if not text:
+        return text
+    tagged = _RenderedChartText(text)
+    tagged.patient_complete = patient_complete
+    return tagged
 
 
 class ContextSourceError(RuntimeError):
@@ -317,6 +356,7 @@ class ContextView:
     input_limit: int
     original_text: str = field(default="", compare=False)
     preamble: str = field(default="", compare=False)
+    patient_complete: bool = field(default=True, compare=False)
 
     @property
     def included_ids(self) -> Tuple[str, ...]:
@@ -324,8 +364,11 @@ class ContextView:
 
     def render(self) -> str:
         if self.mode == "full" and self.original_text:
-            return self.original_text
-        return self.preamble + _render_records(self.records, self.record_indices)
+            return _tag_chart_text(self.original_text, self.patient_complete)
+        return _tag_chart_text(
+            self.preamble + _render_records(self.records, self.record_indices),
+            self.patient_complete,
+        )
 
     def mappings(self) -> list[dict[str, Any]]:
         return [
@@ -540,16 +583,37 @@ class StaticKnowledgeSource:
         return EvidenceLedger(tuple(records))
 
 
+_DEFAULT_QUERYSTORE_SLICE_OVERFLOW_CHARS = 120_000
+
+
 class QueryStoreSource:
     name = "querystore"
     priority = 50
     supports_patient = True
 
     def __init__(
-        self, client: QueryStoreClient, *, cache: Optional[PatientLedgerCache] = None
+        self,
+        client: QueryStoreClient,
+        *,
+        cache: Optional[PatientLedgerCache] = None,
+        slice_overflow_chars: Optional[int] = None,
     ) -> None:
         self.client = client
         self.cache = cache if cache is not None else default_patient_ledger_cache()
+        self.slice_overflow_chars = slice_overflow_chars
+
+    def _effective_slice_overflow_chars(self) -> int:
+        if self.slice_overflow_chars is not None:
+            return max(0, int(self.slice_overflow_chars))
+        raw_env = (os.getenv("QUERYSTORE_SLICE_OVERFLOW_CHARS") or "").strip()
+        if raw_env:
+            try:
+                return max(0, int(raw_env))
+            except ValueError:
+                pass
+        if isinstance(self.client, QueryStoreClient):
+            return _DEFAULT_QUERYSTORE_SLICE_OVERFLOW_CHARS
+        return 0
 
     async def fetch(self, request: ContextRequest) -> EvidenceLedger:
         if not request.patient:
@@ -574,35 +638,47 @@ class QueryStoreSource:
                 f"Querystore could not retrieve patient {request.patient!r}: {exc}",
                 source=self.name,
             ) from exc
-        for attempt in range(2):
-            try:
-                slice_tiers, slice_ranks, slice_metadata = await self._slice_selection(
-                    request, expected_snapshot_id=cached_ledger.snapshot_id
-                )
-                break
-            except InconsistentSnapshotError:
-                if attempt:
-                    raise ContextSourceError(
-                        "context_source_failed",
-                        "Querystore changed the patient chart while selecting context.",
-                        source=self.name,
-                    )
-                cached_ledger = await self.cache.get_ledger(
-                    cache_key,
-                    lambda if_none_match: self.client.fetch_patient_ledger(
-                        request.patient, if_none_match=if_none_match
-                    ),
-                )
         raw_records = list(cached_ledger.records)
-        # A current QueryStore slice already ran the question-aware ranked selection. Reuse its
-        # similarity order instead of issuing the same embedding/index query a second time. The
-        # separate ranked endpoint remains a compatibility fallback for older deployments.
-        rank_by_identity = (
-            slice_ranks
-            if slice_metadata.get("similarity_ranks_complete") is True
-            else await self._ranked_candidate_identities(request, raw_records)
-        )
         chart, mappings = render_chart(raw_records)
+        overflow_chars = self._effective_slice_overflow_chars()
+        if (
+            overflow_chars > 0
+            and cached_ledger.projection_complete
+            and len(chart) <= overflow_chars
+        ):
+            slice_tiers: dict[tuple[Optional[str], Optional[str]], str] = {}
+            rank_by_identity: dict[tuple[Optional[str], Optional[str]], int] = {}
+            slice_metadata: dict[str, Any] = {}
+        else:
+            for attempt in range(2):
+                try:
+                    slice_tiers, slice_ranks, slice_metadata = await self._slice_selection(
+                        request, expected_snapshot_id=cached_ledger.snapshot_id
+                    )
+                    break
+                except InconsistentSnapshotError:
+                    if attempt:
+                        raise ContextSourceError(
+                            "context_source_failed",
+                            "Querystore changed the patient chart while selecting context.",
+                            source=self.name,
+                        )
+                    cached_ledger = await self.cache.get_ledger(
+                        cache_key,
+                        lambda if_none_match: self.client.fetch_patient_ledger(
+                            request.patient, if_none_match=if_none_match
+                        ),
+                    )
+                    raw_records = list(cached_ledger.records)
+                    chart, mappings = render_chart(raw_records)
+            # A current QueryStore slice already ran the question-aware ranked selection. Reuse its
+            # similarity order instead of issuing the same embedding/index query a second time. The
+            # separate ranked endpoint remains a compatibility fallback for older deployments.
+            rank_by_identity = (
+                slice_ranks
+                if slice_metadata.get("similarity_ranks_complete") is True
+                else await self._ranked_candidate_identities(request, raw_records)
+            )
         records: list[EvidenceRecord] = []
         raw_by_key = {
             (record.get("resourceType"), record.get("resourceUuid")): record
@@ -891,6 +967,7 @@ class RouterTokenCounter:
         api_key: Optional[str] = None,
         *,
         timeout: Optional[float] = None,
+        client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self.base_url = (base_url or llm_config.base_url).rstrip("/")
         self.api_key = api_key if api_key is not None else llm_config.api_key
@@ -901,7 +978,7 @@ class RouterTokenCounter:
             except ValueError:
                 timeout = 120.0
         self.timeout = timeout
-        self._client: Optional[httpx.AsyncClient] = None
+        self._client: Optional[httpx.AsyncClient] = client
         self._chat_counts: OrderedDict[str, int] = OrderedDict()
         self._http_requests = 0
         self._chat_cache_hits = 0
@@ -977,6 +1054,13 @@ class RouterTokenCounter:
             self._chat_counts.popitem(last=False)
         return count
 
+    @staticmethod
+    def _router_root_url(base_url: str) -> str:
+        clean = base_url.rstrip("/")
+        if clean.endswith("/v1"):
+            clean = clean[:-3].rstrip("/")
+        return clean
+
     async def _post_token_request(self, client, url, *, json, headers):
         """Retry one dropped connection across idempotent token-count requests."""
         for attempt in range(2):
@@ -989,6 +1073,8 @@ class RouterTokenCounter:
         raise AssertionError("unreachable")
 
     async def count(self, model: str, text: str) -> int:
+        if self._chat_count_modes.get(self.base_url) == "local_fallback":
+            return LocalDeterministicTokenCounter._estimate_tokens(text)
         if not llm_config.is_remote_openai:
             await model_provisioner.ensure_local_model_provisioned(model)
         backend_model = resolve_backend_model(
@@ -996,6 +1082,7 @@ class RouterTokenCounter:
             provider=llm_config.provider,
             model_map_raw=llm_config.model_map_raw,
         )
+        root_url = self._router_root_url(self.base_url)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -1004,10 +1091,13 @@ class RouterTokenCounter:
             async with self._hold_local_router_lock(backend_model):
                 response = await self._post_token_request(
                     self._http_client(),
-                    f"{self.base_url}/tokenize",
+                    f"{root_url}/tokenize",
                     json=payload,
                     headers=headers,
                 )
+                if response.status_code in (404, 405):
+                    self._chat_count_modes[self.base_url] = "local_fallback"
+                    return LocalDeterministicTokenCounter._estimate_tokens(text)
                 response.raise_for_status()
                 body = response.json()
         except Exception as exc:
@@ -1036,6 +1126,10 @@ class RouterTokenCounter:
         """
         if not texts:
             return ()
+        if self._chat_count_modes.get(self.base_url) == "local_fallback":
+            return tuple(
+                LocalDeterministicTokenCounter._estimate_tokens(text) for text in texts
+            )
         if not llm_config.is_remote_openai:
             await model_provisioner.ensure_local_model_provisioned(model)
         backend_model = resolve_backend_model(
@@ -1043,6 +1137,7 @@ class RouterTokenCounter:
             provider=llm_config.provider,
             model_map_raw=llm_config.model_map_raw,
         )
+        root_url = self._router_root_url(self.base_url)
         separator = "\n\x1eMAH-CONTEXT-RECORD-BOUNDARY\x1e\n"
         suffix = 0
         while any(separator in text for text in texts):
@@ -1067,7 +1162,7 @@ class RouterTokenCounter:
             async with self._hold_local_router_lock(backend_model):
                 response = await self._post_token_request(
                     self._http_client(),
-                    f"{self.base_url}/tokenize",
+                    f"{root_url}/tokenize",
                     json={
                         "model": backend_model,
                         "content": content,
@@ -1077,6 +1172,12 @@ class RouterTokenCounter:
                     },
                     headers=headers,
                 )
+                if response.status_code in (404, 405):
+                    self._chat_count_modes[self.base_url] = "local_fallback"
+                    return tuple(
+                        LocalDeterministicTokenCounter._estimate_tokens(text)
+                        for text in texts
+                    )
                 response.raise_for_status()
                 tokens = response.json().get("tokens")
             if not isinstance(tokens, list):
@@ -1126,7 +1227,9 @@ class RouterTokenCounter:
 
         Newer servers expose a direct chat input-token endpoint. Older supported
         router builds expose the equivalent two-step operation: apply the model's
-        chat template, then tokenize that rendered prompt.
+        chat template, then tokenize that rendered prompt. OpenAI-only servers
+        (LiteLLM, Ollama, vLLM) without llama.cpp tokenizer endpoints fall back
+        cleanly to deterministic subword estimation.
         """
         if not llm_config.is_remote_openai:
             await model_provisioner.ensure_local_model_provisioned(model)
@@ -1135,6 +1238,7 @@ class RouterTokenCounter:
             provider=llm_config.provider,
             model_map_raw=llm_config.model_map_raw,
         )
+        root_url = self._router_root_url(self.base_url)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -1147,6 +1251,9 @@ class RouterTokenCounter:
             self._chat_counts.move_to_end(count_key)
             return cached
         self._chat_counts_performed += 1
+        if self._chat_count_modes.get(self.base_url) == "local_fallback":
+            local_count = await LocalDeterministicTokenCounter().count_chat(model, body)
+            return self._remember_chat_count(count_key, local_count)
         try:
             client = self._http_client()
             async with self._hold_local_router_lock(backend_model):
@@ -1154,11 +1261,11 @@ class RouterTokenCounter:
                 if mode != "template":
                     response = await self._post_token_request(
                         client,
-                        f"{self.base_url}/v1/chat/completions/input_tokens",
+                        f"{root_url}/v1/chat/completions/input_tokens",
                         json=body,
                         headers=headers,
                     )
-                    if response.status_code != 404:
+                    if response.status_code not in (404, 405):
                         response.raise_for_status()
                         result = response.json()
                         count = result.get("input_tokens")
@@ -1179,17 +1286,23 @@ class RouterTokenCounter:
                 }
                 template = await self._post_token_request(
                     client,
-                    f"{self.base_url}/apply-template",
+                    f"{root_url}/apply-template",
                     json=template_body,
                     headers=headers,
                 )
+                if template.status_code in (404, 405):
+                    self._chat_count_modes[self.base_url] = "local_fallback"
+                    local_count = await LocalDeterministicTokenCounter().count_chat(
+                        model, body
+                    )
+                    return self._remember_chat_count(count_key, local_count)
                 template.raise_for_status()
                 prompt = template.json().get("prompt")
                 if not isinstance(prompt, str):
                     raise ValueError("apply-template response had no prompt")
                 tokenized = await self._post_token_request(
                     client,
-                    f"{self.base_url}/tokenize",
+                    f"{root_url}/tokenize",
                     json={
                         "model": backend_model,
                         "content": prompt,
@@ -1198,6 +1311,12 @@ class RouterTokenCounter:
                     },
                     headers=headers,
                 )
+                if tokenized.status_code in (404, 405):
+                    self._chat_count_modes[self.base_url] = "local_fallback"
+                    local_count = await LocalDeterministicTokenCounter().count_chat(
+                        model, body
+                    )
+                    return self._remember_chat_count(count_key, local_count)
                 tokenized.raise_for_status()
                 tokens = tokenized.json().get("tokens")
                 if isinstance(tokens, list):
@@ -1212,27 +1331,38 @@ class RouterTokenCounter:
 
 
 class LocalDeterministicTokenCounter:
-    """Offline deterministic token counter for remote OpenAI/OpenRouter endpoints.
+    """Offline exact token counter (bundled Gemma 4 SentencePiece + OpenAI tiktoken).
 
-    Uses conservative UTF-8 subword chunking (splitting long tokens every 4 bytes)
-    so context selection and prompt-budget enforcement stay deterministic even when
-    the upstream endpoint does not expose llama.cpp's ``/tokenize`` API.
+    Zero HTTP calls are made at runtime: Gemma/MedGemma models use the bundled
+    Gemma 4 SentencePiece tokenizer asset, and OpenAI/BPE families use pre-cached
+    tiktoken encodings so ``mac-hub``, ``gpu-hub``, and ``api-hub`` count identical
+    exact prompt tokens in ``<1 ms``.
     """
 
-    _CHUNK_RE = re.compile(r"\s+|\w+|[^\w\s]", re.UNICODE)
+    _CHAT_COUNT_CACHE_SIZE = 32
 
     def __init__(self) -> None:
         self._chat_counts_performed = 0
+        self._chat_cache_hits = 0
+        self._chat_counts: OrderedDict[str, int] = OrderedDict()
+
+    @staticmethod
+    def _family_for_model(model: str = "") -> str:
+        resolved = resolve_backend_model(
+            model,
+            provider=llm_config.provider,
+            model_map_raw=llm_config.model_map_raw,
+        )
+        return tokenizers_registry.infer_tokenizer_family(resolved or model)
 
     @classmethod
-    def _estimate_tokens(cls, text: str) -> int:
+    def _estimate_tokens(cls, text: str, model: str = "gemma-4-12b") -> int:
         if not text:
             return 0
-        count = 0
-        for piece in cls._CHUNK_RE.findall(text):
-            utf8_len = len(piece.encode("utf-8"))
-            count += max(1, (utf8_len + 3) // 4)
-        return count
+        counter = tokenizers_registry.get_exact_token_counter(
+            cls._family_for_model(model)
+        )
+        return counter(text)
 
     async def aclose(self) -> None:
         return None
@@ -1241,41 +1371,42 @@ class LocalDeterministicTokenCounter:
         return {
             "http_requests": 0,
             "chat_counts_performed": self._chat_counts_performed,
-            "chat_cache_hits": 0,
+            "chat_cache_hits": self._chat_cache_hits,
             "chat_count_mode": "local_deterministic",
-            "cached_prompt_counts": 0,
+            "cached_prompt_counts": len(self._chat_counts),
         }
 
     async def count(self, model: str, text: str) -> int:
-        del model
-        return self._estimate_tokens(text)
+        return self._estimate_tokens(text, model)
 
     async def count_records(self, model: str, texts: Sequence[str]) -> Tuple[int, ...]:
-        del model
-        return tuple(self._estimate_tokens(text) for text in texts)
+        if not texts:
+            return ()
+        counter = tokenizers_registry.get_exact_token_counter(
+            self._family_for_model(model)
+        )
+        return tuple(counter(text) for text in texts)
 
     async def count_chat(self, model: str, payload: Mapping[str, Any]) -> int:
-        del model
+        family = self._family_for_model(model)
+        cache_key = RouterTokenCounter._chat_count_key(family, payload)
+        cached = self._chat_counts.get(cache_key)
+        if cached is not None:
+            self._chat_cache_hits += 1
+            self._chat_counts.move_to_end(cache_key)
+            return cached
         self._chat_counts_performed += 1
-        total = 4
-        for message in payload.get("messages") or ():
-            total += 6
-            if isinstance(message, Mapping):
-                content = message.get("content")
-                if isinstance(content, str):
-                    total += self._estimate_tokens(content)
-                elif content is not None:
-                    total += self._estimate_tokens(
-                        json.dumps(content, ensure_ascii=False)
-                    )
-                if message.get("tool_calls"):
-                    total += self._estimate_tokens(
-                        json.dumps(message.get("tool_calls"), ensure_ascii=False)
-                    )
-        if payload.get("tools"):
-            total += self._estimate_tokens(
-                json.dumps(payload.get("tools"), ensure_ascii=False)
-            )
+        messages = payload.get("messages") or ()
+        tools = payload.get("tools") or None
+        total = tokenizers_registry.count_chat_messages_tokens(
+            messages,
+            tools=tools,
+            tokenizer_family=family,
+        )
+        self._chat_counts[cache_key] = total
+        self._chat_counts.move_to_end(cache_key)
+        while len(self._chat_counts) > self._CHAT_COUNT_CACHE_SIZE:
+            self._chat_counts.popitem(last=False)
         return total
 
 
@@ -1305,11 +1436,14 @@ def _inline_chart(messages: Sequence[Mapping[str, Any]]) -> str:
 
 def is_chart_message(message: Mapping[str, Any]) -> bool:
     content = message.get("content")
-    if message.get("role") != "user" or not isinstance(content, str):
+    role = message.get("role")
+    if role not in {"user", "system"} or not isinstance(content, str):
         return False
-    return CHART_MARKER in content or any(
-        _CHART_LINE.match(line.strip()) for line in content.splitlines()
-    )
+    if getattr(content, "is_records_prefix", False) or CHART_MARKER in content:
+        return True
+    if role != "user":
+        return False
+    return any(_CHART_LINE.match(line.strip()) for line in content.splitlines())
 
 
 async def fit_message_history(
@@ -1642,11 +1776,24 @@ async def select_context(
     def canonical(records: Sequence[EvidenceRecord]) -> list[EvidenceRecord]:
         return sorted(records, key=lambda item: source_indices[id(item)])
 
+    all_patient_ids = {
+        record.stable_id
+        for record in ledger.records
+        if not _is_supplemental_record(record)
+    }
+
+    def has_all_patient_records(records: Sequence[EvidenceRecord]) -> bool:
+        if not all_patient_ids:
+            return True
+        included_set = {record.stable_id for record in records}
+        return all_patient_ids <= included_set
+
     def render_selected(records: Sequence[EvidenceRecord]) -> str:
         ordered = canonical(records)
-        return ledger.preamble + _render_records(
+        rendered = ledger.preamble + _render_records(
             ordered, [source_indices[id(record)] for record in ordered]
         )
+        return _tag_chart_text(rendered, has_all_patient_records(ordered))
 
     async def measure(chart: str) -> int:
         candidate_input = fixed_text + ("\n" if fixed_text and chart else "") + chart
@@ -1660,7 +1807,7 @@ async def select_context(
     all_eligible_chart = render_selected(all_eligible_records)
     all_eligible_tokens: Optional[int] = None
     if not zero_relevance_ids:
-        full_chart = ledger.render()
+        full_chart = _tag_chart_text(ledger.render(), True)
         full_tokens = await measure(full_chart)
         if full_tokens <= budget.input_limit:
             return ContextView(
@@ -1676,9 +1823,75 @@ async def select_context(
                 input_limit=budget.input_limit,
                 original_text=full_chart,
                 preamble=ledger.preamble,
+                patient_complete=True,
             )
-        if full_chart == all_eligible_chart:
+        if str(full_chart) == str(all_eligible_chart):
             all_eligible_tokens = full_tokens
+    elif recent_core_limit >= _RECENT_CLINICAL_CORE_LIMIT:
+        # When the full patient chart plus eligible supplemental references fits within
+        # the input budget, retain every patient record so messages[0] stays 100%
+        # question-invariant across single-turn and multi-turn queries on that patient
+        # while still excluding zero-relevance supplemental KB articles.
+        zero_relevance_supp_ids = {
+            record.stable_id
+            for record in ledger.records
+            if record.stable_id in zero_relevance_ids and _is_supplemental_record(record)
+        }
+        full_patient_records = [
+            record
+            for record in ledger.records
+            if record.stable_id not in zero_relevance_supp_ids
+        ]
+        if len(full_patient_records) > len(all_eligible_records):
+            if not zero_relevance_supp_ids:
+                full_chart = _tag_chart_text(ledger.render(), True)
+                full_tokens = await measure(full_chart)
+                if full_tokens <= budget.input_limit:
+                    return ContextView(
+                        records=ledger.records,
+                        record_indices=tuple(range(1, len(ledger.records) + 1)),
+                        mode="full",
+                        included=tuple(
+                            IncludedRecord(record.stable_id, "full_context")
+                            for record in ledger.records
+                        ),
+                        excluded=(),
+                        input_tokens=full_tokens,
+                        input_limit=budget.input_limit,
+                        original_text=full_chart,
+                        preamble=ledger.preamble,
+                        patient_complete=True,
+                    )
+            else:
+                full_patient_chart = render_selected(full_patient_records)
+                full_patient_tokens = await measure(full_patient_chart)
+                if full_patient_tokens <= budget.input_limit:
+                    return ContextView(
+                        records=tuple(full_patient_records),
+                        record_indices=tuple(
+                            source_indices[id(record)]
+                            for record in full_patient_records
+                        ),
+                        mode="selected",
+                        included=tuple(
+                            IncludedRecord(
+                                record.stable_id,
+                                ranked_reasons.get(
+                                    record.stable_id, "full_patient_chart"
+                                ),
+                            )
+                            for record in full_patient_records
+                        ),
+                        excluded=tuple(
+                            ExcludedRecord(record.stable_id, "zero_relevance")
+                            for record in ledger.records
+                            if record.stable_id in zero_relevance_supp_ids
+                        ),
+                        input_tokens=full_patient_tokens,
+                        input_limit=budget.input_limit,
+                        preamble=ledger.preamble,
+                        patient_complete=True,
+                    )
 
     if all_eligible_tokens is None:
         all_eligible_tokens = await measure(all_eligible_chart)
@@ -1702,6 +1915,7 @@ async def select_context(
             input_tokens=all_eligible_tokens,
             input_limit=budget.input_limit,
             preamble=ledger.preamble,
+            patient_complete=has_all_patient_records(all_eligible_records),
         )
 
     protected_slice_tiers = {"exact", "typed", "panel"}
@@ -1826,4 +2040,5 @@ async def select_context(
         input_tokens=current_tokens,
         input_limit=budget.input_limit,
         preamble=ledger.preamble,
+        patient_complete=has_all_patient_records(selected),
     )
