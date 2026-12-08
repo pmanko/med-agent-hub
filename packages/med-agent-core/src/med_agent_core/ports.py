@@ -72,8 +72,23 @@ class SafetyWarningItem:
     reference_ids: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
+        w_type = (
+            "contraindication"
+            if self.category in {"drug_allergy", "drug_condition"}
+            else ("overdose" if self.category == "overdose" else "interaction")
+        )
+        if " (" in self.summary and self.category == "drug_drug":
+            drug_label = self.summary.split(" (", 1)[0].strip()
+        elif self.substances:
+            drug_label = " + ".join(s[:1].upper() + s[1:] for s in self.substances)
+        else:
+            drug_label = self.category
+        sev_display = self.severity.capitalize() if self.severity else None
         return {
-            "severity": self.severity,
+            "type": w_type,
+            "drug": drug_label,
+            "detail": self.summary,
+            "severity": sev_display,
             "category": self.category,
             "summary": self.summary,
             "substances": list(self.substances),
@@ -95,7 +110,7 @@ class SafetyCheckOutcome:
 
     def to_wire_dict(self) -> Dict[str, Any]:
         return {
-            "schema_version": "1.0",
+            "schema_version": "drug_safety.v1",
             "status": self.status,
             "package": {
                 "id": self.package_id,

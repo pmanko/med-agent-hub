@@ -161,3 +161,123 @@ def test_med_agent_runtime_components() -> None:
         assert cache.size == 1
 
     asyncio.run(_run())
+
+
+def test_openmrs_wire_safety_warnings_temporal_gate_and_needs_review() -> None:
+    from dataclasses import dataclass, field
+    import json
+
+    from med_agent_core.ports import SafetyCheckOutcome, SafetyWarningItem
+    from med_agent_runtime.pipeline import execute_clinical_turn
+    from med_agent_runtime.profiles import CompiledExecutionPlan
+
+    @dataclass
+    class _Turn:
+        question: str
+        messages: list
+        mappings: list
+        temporal_facts: dict
+        safety_status: str
+        safety_wire: dict
+        patient_uuid: str = "pat-1"
+        reference_date: str = "2026-11-26"
+        chart_text: str = "[1] Drug order: Rifampicin and TLD"
+        compact_temporal_text: str = ""
+        selected_records: list = field(default_factory=list)
+        excluded_record_count: int = 0
+        knowledge_lines: list = field(default_factory=list)
+
+    warn = SafetyWarningItem(
+        severity="major",
+        category="drug_drug",
+        summary="Rifampicin + Dolutegravir (Major interaction): Decreases DTG exposure.",
+        substances=("dolutegravir", "rifampicin"),
+        reference_ids=("ddi-reference:DDInter1590:DDInter582",),
+    )
+    allergy = SafetyWarningItem(
+        severity="major",
+        category="drug_allergy",
+        summary="Sulfamethoxazole conflicts with documented allergy 'Sulfonamides'.",
+        substances=("sulfamethoxazole",),
+    )
+    outcome = SafetyCheckOutcome(
+        status="checked",
+        package_id="openmrs-ddinter2-ciel",
+        package_version="1.5",
+        warnings=(warn, allergy),
+    )
+    wire = outcome.to_wire_dict()
+    assert wire["schema_version"] == "drug_safety.v1"
+    assert wire["warnings"][0]["type"] == "interaction"
+    assert wire["warnings"][0]["drug"] == "Rifampicin + Dolutegravir"
+    assert wire["warnings"][0]["detail"] == warn.summary
+    assert wire["warnings"][0]["severity"] == "Major"
+    assert wire["warnings"][1]["type"] == "contraindication"
+    assert wire["warnings"][1]["drug"] == "Sulfamethoxazole"
+
+    class _FakeSouthbound:
+        async def stream_chunks(self, **_kwargs):
+            yield (
+                "content",
+                json.dumps(
+                    {
+                        "answer": "Patient is taking Rifampicin and Dolutegravir [1].",
+                        "citations": [1],
+                        "blocks": [],
+                    }
+                ),
+            )
+
+        async def complete(self, **_kwargs) -> str:
+            return json.dumps(
+                {
+                    "answer_ok": False,
+                    "errors": [{"wrong": "missed dose adjustment", "chart": "50mg BID"}],
+                }
+            )
+
+    assembled = _Turn(
+        question="What HIV and TB meds is the patient taking?",
+        messages=[{"role": "user", "content": "What HIV and TB meds is the patient taking?"}],
+        mappings=[
+            {
+                "index": 1,
+                "resourceType": "drug_order",
+                "resourceUuid": "ord-1",
+                "date": "2026-11-01",
+                "text": "Rifampicin and TLD",
+            }
+        ],
+        temporal_facts={"reference_date": "2026-11-26", "date_ledger": ["2026-11-01"]},
+        safety_status="checked",
+        safety_wire=wire,
+    )
+    plan = CompiledExecutionPlan(
+        model_alias="gemma-4-12b",
+        resolved_backend_model="gemma-4-12b",
+        mode="fast_checked",
+        staged=True,
+        indepth=False,
+        review_pass=True,
+        temporal_check="enforce",
+    )
+
+    async def _run_turn():
+        events = []
+        async for ev_name, payload in execute_clinical_turn(
+            model_name="gemma-4-12b",
+            plan=plan,
+            assembled=assembled,
+            southbound=_FakeSouthbound(),  # type: ignore[arg-type]
+            prompt_loader_fn=lambda _n: "Review prompt",
+        ):
+            events.append((ev_name, payload))
+        return events
+
+    events = asyncio.run(_run_turn())
+    by_name = {name: payload for name, payload in events}
+    assert by_name["answer_done"]["safetyWarnings"] == wire["warnings"]
+    assert "temporalGate" in by_name["answer_done"]
+    assert by_name["done"]["safetyWarnings"] == wire["warnings"]
+    assert "temporalGate" in by_name["done"]
+    assert by_name["done"]["answerValidation"]["status"] == "needs_review"
