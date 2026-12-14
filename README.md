@@ -151,7 +151,22 @@ thread.
 - References resolve against the complete current evidence ledger and carry source id, resource metadata, source text, usage locations, resolution state, and final grounding state.
 - Citation count is metadata, not a confidence score.
 
-Trace packages are appended to `$TEAM_TRACE_DIR/trace.jsonl` (default `/app/trace`) and include request correlation metadata, the final answer, original draft when applicable, context selection, temporal facts summary, Answer and In-Depth gate results, final references, model roles, sampling settings, and ordered stage steps.
+Trace packages are appended to `$TEAM_TRACE_DIR/trace.jsonl` (default `/app/trace`) and include request correlation metadata, a `medlog` correlation receipt (`run_id`, `start_event_id`, `output_event_id`, `traceparent`), the final answer, original draft when applicable, context selection, temporal facts summary, Answer and In-Depth gate results, final references, model roles, sampling settings, and ordered stage steps.
+
+### TurnTrace & MedLog v0.1 Auditability
+
+Every turn builds one canonical `TurnTrace` (`server/medlog_trace.py`) and fans out to two non-blocking sinks:
+
+1. **`JsonlTraceSink` (`$TEAM_TRACE_DIR/trace.jsonl`):** Local detail artifact store preserving stage timings, exact request budgets, and offline evaluation diagnostics (`urn:openclinai:hub-*` URIs resolve here).
+2. **`MedLogHttpSink` (`MEDLOG_ENDPOINT` + `MEDLOG_API_KEY`):** Optional asynchronous HTTP emitter targeting `MedLog v0.1` (`/event/inference-start`, `/event/internal-artifact`, `/event/human-output`). Strict no-op when `MEDLOG_ENDPOINT` is unset.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `MEDLOG_ENDPOINT` | unset | Base URL of `MedLog-system` receiver (for example `http://medlog-api:5000`); disabled when empty |
+| `MEDLOG_API_KEY` | unset | `X-API-Key` header sent to `MedLog-system` |
+| `MEDLOG_CONTENT_MODE` | `full` | `full` includes prompt, stage, and output text for synthetic/de-identified evaluation; `redacted` strips all inline clinical text to `[redacted:sha256:<12hex>:chars=<N>]` digests while retaining opaque FHIR `Type/id` references and `urn:openclinai:hub-*` URIs |
+
+Responses echo the W3C `traceparent` HTTP header and attach `x_medlog` (`run_id`, `start_event_id`, `output_event_id`, `medlog_version`, `traceparent`) on blocking JSON responses, OpenAI SSE terminal chunks, and product SSE stage payloads (`answer_done`, `done`). Client applications such as OpenMRS `ChartSearchAI` relay clinician thumbs/comment feedback through `POST /v1/medlog/feedback` (returning `202 Accepted` and emitting `/event/user-feedback`).
 
 ### Drug-safety data
 
@@ -165,7 +180,8 @@ Interaction rules preserve their source-assigned `severity`. `DRUG_SAFETY_MIN_IN
 
 ## Endpoints
 
-- `POST /v1/chat/completions`: blocking or staged streaming profile execution.
+- `POST /v1/chat/completions`: blocking or staged streaming profile execution (returns W3C `traceparent` header and `x_medlog` receipt).
+- `POST /v1/medlog/feedback`: asynchronous clinician thumbs/comment relay to `MedLog v0.1` `/event/user-feedback` (`202 Accepted`; guarded by `HUB_API_KEY` when configured; no-op when `MEDLOG_ENDPOINT` is unset).
 - `GET /v1/models`: configured profile metadata, availability, validation capability,
   exact context requirements, at most one hub-selected available default marker,
   and a versioned top-level `backend` inventory (`catalog_reachable` plus exact
@@ -239,6 +255,7 @@ server/
   engine.py            single stream-and-drain stage engine
   levels.yaml          configured profiles
   levels_loader.py     profile compiler and dynamic leg parser
+  medlog_trace.py      canonical TurnTrace, JsonlTraceSink, MedLogHttpSink, and PHI redaction
   context_sources.py   sources, ledger, exact budgets, deterministic selector
   temporal.py          temporal facts and deterministic gates
   team.py              reusable answer/review/gather/grounding stage helpers

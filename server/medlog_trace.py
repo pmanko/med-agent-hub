@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -19,6 +20,25 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MEDLOG_VERSION = "0.1"
+DEFAULT_CONTENT_MODE = "full"
+_VALID_CONTENT_MODES = frozenset({"full", "redacted"})
+_SAFE_IDENT_RE = re.compile(r"^[a-zA-Z0-9._:/@-]{1,64}$")
+_SAFE_STEP_SCALAR_KEYS = frozenset(
+    {
+        "model",
+        "status",
+        "applied",
+        "selection_mode",
+        "ledger_records",
+        "tier",
+        "budget_tokens",
+        "cache_hit",
+        "elapsed_ms",
+        "tokens_in",
+        "tokens_out",
+        "verdict",
+    }
+)
 _VALID_CALLER_TYPES = frozenset({"clinician", "patient", "admin", "service"})
 _TRACEPARENT_RE = re.compile(
     r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$", re.IGNORECASE
@@ -174,10 +194,51 @@ def _fhir_references(
     return refs
 
 
-def _summarize_step(role: str, step: Mapping[str, Any]) -> str:
+def normalize_content_mode(
+    mode: Optional[str], *, default: str = DEFAULT_CONTENT_MODE
+) -> str:
+    """Normalize ``MEDLOG_CONTENT_MODE`` ('full' or 'redacted'); fail-safe to 'redacted' on unknown values."""
+    if mode is None or not str(mode).strip():
+        return default if default in _VALID_CONTENT_MODES else "redacted"
+    cleaned = str(mode).strip().lower()
+    if cleaned in _VALID_CONTENT_MODES:
+        return cleaned
+    logger.warning(
+        "Unrecognized MEDLOG_CONTENT_MODE=%r; defaulting to 'redacted' for PHI safety.",
+        mode,
+    )
+    return "redacted"
+
+
+def _redact_text_digest(text: Optional[str], *, extra: str = "") -> str:
+    raw = text or ""
+    sha12 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"[redacted:sha256:{sha12}:chars={len(raw)}{extra}]"
+
+
+def _summarize_step(
+    role: str, step: Mapping[str, Any], *, content_mode: str = DEFAULT_CONTENT_MODE
+) -> str:
     compact = {k: v for k, v in step.items() if k != "role"}
     if not compact:
         return f"hub_step:{role}"
+    if content_mode == "redacted":
+        safe_meta: Dict[str, Any] = {}
+        for key in sorted(compact.keys()):
+            val = compact[key]
+            if isinstance(val, bool) or isinstance(val, (int, float)):
+                safe_meta[key] = val
+            elif key in _SAFE_STEP_SCALAR_KEYS and isinstance(val, str):
+                trimmed = val.strip()
+                if _SAFE_IDENT_RE.match(trimmed):
+                    safe_meta[key] = trimmed
+            elif isinstance(val, (list, tuple)):
+                safe_meta[f"{key}_count"] = len(val)
+            elif isinstance(val, str):
+                safe_meta[f"{key}_chars"] = len(val)
+        raw_json = json.dumps(compact, sort_keys=True, ensure_ascii=False, default=str)
+        safe_meta["sha256"] = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()[:12]
+        return f"hub_step:{role} {json.dumps(safe_meta, ensure_ascii=False)}"
     encoded = json.dumps(compact, ensure_ascii=False, default=str)
     if len(encoded) > 3500:
         encoded = encoded[:3500] + "..."
@@ -306,8 +367,12 @@ class TurnTrace:
             }
         return ctx
 
-    def to_medlog_events(self) -> List[Tuple[str, Dict[str, Any]]]:
+    def to_medlog_events(
+        self, *, content_mode: str = DEFAULT_CONTENT_MODE
+    ) -> List[Tuple[str, Dict[str, Any]]]:
         """Project this turn into ordered ``(endpoint_path, event_payload)`` pairs."""
+        mode = normalize_content_mode(content_mode)
+        redacted = mode == "redacted"
         sys_meta: Dict[str, Any] = {
             "hostname": socket.gethostname(),
             "app_name": "med-agent-hub",
@@ -321,10 +386,17 @@ class TurnTrace:
         )
 
         start_semantic = self._base_semantic_context(include_evidence_refs=False)
-        if self.input_messages:
-            start_semantic["input_messages"] = self.input_messages
-        if self.system_instructions:
-            start_semantic["system_instructions"] = self.system_instructions
+        if not redacted:
+            if self.input_messages:
+                start_semantic["input_messages"] = self.input_messages
+            if self.system_instructions:
+                start_semantic["system_instructions"] = self.system_instructions
+
+        prompt_value = (
+            _redact_text_digest(self.question)
+            if redacted
+            else (self.question[:2000] if self.question else "(empty)")
+        )
 
         start_payload: Dict[str, Any] = {
             "event_id": self.start_event_id,
@@ -342,7 +414,7 @@ class TurnTrace:
             },
             "target_identity": target_identity,
             "inputs": {
-                "prompt": self.question[:2000] if self.question else "(empty)",
+                "prompt": prompt_value,
                 "input_uri": f"urn:openclinai:hub-input:{self.medlog_run_id}",
             },
             "semantic_context": start_semantic,
@@ -397,20 +469,30 @@ class TurnTrace:
                         f"urn:openclinai:hub-artifact:{self.medlog_run_id}:{step.index}:{safe_role}"
                     ),
                     "mime_type": "application/json",
-                    "description": _summarize_step(step.role, step.raw),
+                    "description": _summarize_step(
+                        step.role, step.raw, content_mode=mode
+                    ),
                 },
                 "semantic_context": art_semantic,
             }
             events.append(("/event/internal-artifact", art_payload))
 
         out_semantic = self._base_semantic_context(include_evidence_refs=True)
-        out_semantic["output_messages"] = [
-            {
-                "role": "assistant",
-                "parts": [{"type": "text", "content": self.answer_text or "(empty)"}],
-                "finish_reason": "stop",
-            }
-        ]
+        if not redacted:
+            out_semantic["output_messages"] = [
+                {
+                    "role": "assistant",
+                    "parts": [{"type": "text", "content": self.answer_text or "(empty)"}],
+                    "finish_reason": "stop",
+                }
+            ]
+        summary_value = (
+            _redact_text_digest(
+                self.answer_text, extra=f":refs={len(self.final_references)}"
+            )
+            if redacted
+            else (self.answer_text or "")
+        )
         out_payload: Dict[str, Any] = {
             "event_id": self.output_event_id,
             "run_id": self.medlog_run_id,
@@ -421,7 +503,7 @@ class TurnTrace:
             "output": {
                 "output_type": "text",
                 "output_uri": f"urn:openclinai:hub-output:{self.medlog_run_id}",
-                "summary": self.answer_text or "",
+                "summary": summary_value,
             },
             "semantic_context": out_semantic,
         }
@@ -617,15 +699,122 @@ class JsonlTraceSink:
             f.write(json.dumps(entry, default=str) + "\n")
 
 
+def build_clinician_feedback_events(
+    *,
+    medlog_run_id: str,
+    output_event_id: str,
+    rating: str,
+    comment: Optional[str] = None,
+    user_id: Optional[str] = None,
+    caller_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    patient_id: Optional[str] = None,
+    audit_log_id: Optional[str] = None,
+    content_mode: str = DEFAULT_CONTENT_MODE,
+    timestamp: Optional[str] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Build deterministic ``/event/user-feedback`` payloads for clinician thumbs and optional comment."""
+    run_uuid = str(uuid.UUID(str(medlog_run_id).strip()))
+    out_uuid = str(uuid.UUID(str(output_event_id).strip()))
+    norm_rating = str(rating or "").strip().lower()
+    if norm_rating in {"positive", "up"}:
+        thumbs_val = "up"
+    elif norm_rating in {"negative", "down"}:
+        thumbs_val = "down"
+    else:
+        raise ValueError(f"Unsupported feedback rating {rating!r}; expected 'positive'|'negative' or 'up'|'down'.")
+
+    mode = normalize_content_mode(content_mode)
+    ts = _normalize_iso(timestamp, _utc_now_iso())
+    sys_meta: Dict[str, Any] = {
+        "hostname": socket.gethostname(),
+        "app_name": str(caller_id or "med-agent-hub").strip() or "med-agent-hub",
+        "proc_id": str(os.getpid()),
+    }
+    semantic_ctx: Dict[str, Any] = {
+        "fhir": {
+            "version": "4.0.1",
+            "recorded": ts,
+            **(
+                {"references": [{"role": "target", "reference": f"Patient/{patient_id.strip()}"}]}
+                if isinstance(patient_id, str) and patient_id.strip()
+                else {}
+            ),
+        }
+    }
+    actor = (user_id or caller_id or "").strip()
+    if actor:
+        semantic_ctx["user"] = {"id": actor}
+    if isinstance(session_id, str) and session_id.strip():
+        semantic_ctx["session"] = {"id": session_id.strip()}
+
+    audit_scope = (audit_log_id or "").strip()
+    thumbs_event_id = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"urn:openclinai:medlog-feedback:thumbs:{run_uuid}:{out_uuid}:{thumbs_val}:{audit_scope}",
+        )
+    )
+    events: List[Tuple[str, Dict[str, Any]]] = [
+        (
+            "/event/user-feedback",
+            {
+                "event_id": thumbs_event_id,
+                "run_id": run_uuid,
+                "parent_event_id": out_uuid,
+                "timestamp": ts,
+                "medlog_version": MEDLOG_VERSION,
+                "system_metadata": dict(sys_meta),
+                "feedback": {"feedback_type": "thumbs", "value": thumbs_val},
+                "semantic_context": dict(semantic_ctx),
+            },
+        )
+    ]
+
+    cleaned_comment = (comment or "").strip()
+    if cleaned_comment:
+        comment_sha = hashlib.sha256(cleaned_comment.encode("utf-8")).hexdigest()[:16]
+        text_event_id = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"urn:openclinai:medlog-feedback:text:{run_uuid}:{out_uuid}:{comment_sha}:{audit_scope}",
+            )
+        )
+        text_val = (
+            _redact_text_digest(cleaned_comment)
+            if mode == "redacted"
+            else cleaned_comment[:2000]
+        )
+        events.append(
+            (
+                "/event/user-feedback",
+                {
+                    "event_id": text_event_id,
+                    "run_id": run_uuid,
+                    "parent_event_id": out_uuid,
+                    "timestamp": ts,
+                    "medlog_version": MEDLOG_VERSION,
+                    "system_metadata": dict(sys_meta),
+                    "feedback": {"feedback_type": "text", "text": text_val},
+                    "semantic_context": dict(semantic_ctx),
+                },
+            )
+        )
+    return events
+
+
 async def _post_medlog_events_async(
     endpoint: str,
     api_key: str,
     events: Sequence[Tuple[str, Dict[str, Any]]],
     *,
     timeout_s: float = 5.0,
+    traceparent: Optional[str] = None,
 ) -> None:
     base = endpoint.rstrip("/")
     headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
+    if isinstance(traceparent, str) and traceparent.strip():
+        headers["traceparent"] = traceparent.strip()
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for path, payload in events:
             url = f"{base}{path}"
@@ -664,11 +853,16 @@ def _post_medlog_events_sync(
     events: Sequence[Tuple[str, Dict[str, Any]]],
     *,
     timeout_s: float = 5.0,
+    traceparent: Optional[str] = None,
 ) -> None:
     try:
         asyncio.run(
             _post_medlog_events_async(
-                endpoint, api_key, events, timeout_s=timeout_s
+                endpoint,
+                api_key,
+                events,
+                timeout_s=timeout_s,
+                traceparent=traceparent,
             )
         )
     except Exception as exc:  # pragma: no cover - defensive
@@ -690,23 +884,41 @@ class MedLogHttpSink:
     Strict no-op when ``MEDLOG_ENDPOINT`` or ``MEDLOG_API_KEY`` is unset.
     """
 
-    def __init__(self, endpoint: Optional[str], api_key: Optional[str], *, timeout_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        endpoint: Optional[str],
+        api_key: Optional[str],
+        *,
+        content_mode: Optional[str] = None,
+        timeout_s: float = 5.0,
+    ) -> None:
         self.endpoint = (endpoint or "").strip().rstrip("/")
         self.api_key = (api_key or "").strip()
+        self.content_mode = normalize_content_mode(
+            content_mode, default=DEFAULT_CONTENT_MODE
+        )
         self.timeout_s = timeout_s
 
     @classmethod
     def from_env(cls) -> "MedLogHttpSink":
-        return cls(os.getenv("MEDLOG_ENDPOINT"), os.getenv("MEDLOG_API_KEY"))
+        return cls(
+            os.getenv("MEDLOG_ENDPOINT"),
+            os.getenv("MEDLOG_API_KEY"),
+            content_mode=os.getenv("MEDLOG_CONTENT_MODE"),
+        )
 
     @property
     def enabled(self) -> bool:
         return bool(self.endpoint and self.api_key)
 
-    def emit(self, trace: TurnTrace) -> None:
-        if not self.enabled:
+    def emit_events(
+        self,
+        events: Sequence[Tuple[str, Dict[str, Any]]],
+        *,
+        traceparent: Optional[str] = None,
+    ) -> None:
+        if not self.enabled or not events:
             return
-        events = trace.to_medlog_events()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -714,7 +926,11 @@ class MedLogHttpSink:
         if loop is not None and loop.is_running():
             task = loop.create_task(
                 _post_medlog_events_async(
-                    self.endpoint, self.api_key, events, timeout_s=self.timeout_s
+                    self.endpoint,
+                    self.api_key,
+                    events,
+                    timeout_s=self.timeout_s,
+                    traceparent=traceparent,
                 )
             )
             _PENDING_TASKS.add(task)
@@ -725,7 +941,11 @@ class MedLogHttpSink:
         def _cleanup_and_run() -> None:
             try:
                 _post_medlog_events_sync(
-                    self.endpoint, self.api_key, events, timeout_s=self.timeout_s
+                    self.endpoint,
+                    self.api_key,
+                    events,
+                    timeout_s=self.timeout_s,
+                    traceparent=traceparent,
                 )
             finally:
                 t = holder.get("t")
@@ -736,3 +956,9 @@ class MedLogHttpSink:
         holder["t"] = thread
         _PENDING_THREADS.add(thread)
         thread.start()
+
+    def emit(self, trace: TurnTrace) -> None:
+        if not self.enabled:
+            return
+        events = trace.to_medlog_events(content_mode=self.content_mode)
+        self.emit_events(events, traceparent=trace.traceparent)

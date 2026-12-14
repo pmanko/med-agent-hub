@@ -161,6 +161,7 @@ def test_write_trace_concurrent_turns_preserve_exact_run_id_and_parent_tree(
         events: List[Any],
         *,
         timeout_s: float = 5.0,
+        traceparent: Any = None,
     ) -> None:
         await asyncio.sleep(0.01)
         for path, payload in events:
@@ -265,3 +266,211 @@ def test_write_trace_concurrent_turns_preserve_exact_run_id_and_parent_tree(
         idx = prompt_text.split("-")[1]
         assert target_id == f"patient-{idx}"
         assert f"question-{idx}" in out_summary
+
+
+def test_medlog_redacted_mode_strips_all_clinical_prose_while_preserving_jsonl(tmp_path):
+    secret_system = "CONFIDENTIAL_SYS_INSTRUCTION_9921"
+    secret_question = "Does patient Jane Doe have viral load 48210 copies/mL?"
+    secret_draft = "Draft: Jane Doe viral load is 48210 copies/mL [1]."
+    secret_shipped = "Jane Doe had HIV-1 viral load 48210 copies/mL on 2026-05-01 [1]."
+
+    receipt = medlog_trace.mint_turn_receipt()
+    trace = medlog_trace.build_turn_trace(
+        level_id="verified",
+        messages=[
+            {"role": "system", "content": secret_system},
+            {"role": "user", "content": secret_question},
+        ],
+        orchestrator=None,
+        expert=None,
+        synthesizer="gemma-4-12b",
+        validator="qwen3.5-9b",
+        steps=[
+            {"role": "context", "selection_mode": "full", "ledger_records": 4},
+            {
+                "role": "answer_review",
+                "status": "needs_review",
+                "note": "Check Jane Doe viral load 48210 date.",
+                "issues": [{"wrong": secret_draft, "chart": secret_shipped}],
+            },
+        ],
+        answer_confidence={"level": "yellow", "note": secret_shipped},
+        indepth_confidence={},
+        answer_text=secret_shipped,
+        original_answer_text=secret_draft,
+        temporal_gate={"status": "pass", "applied": "none"},
+        context_summary={
+            "selection_mode": "full",
+            "included_ids": ["obs-vl-999"],
+        },
+        request_context={
+            "session": "sess-redacted",
+            "caller_type": "clinician",
+            "caller_id": "openmrs-chartsearchai",
+            "patient": "uuid-patient-jane",
+            "medlog_ids": receipt,
+        },
+        final_references=[
+            {
+                "index": 1,
+                "resourceType": "Observation",
+                "resourceUuid": "11111111-2222-4333-8444-555555555555",
+            }
+        ],
+        hub_revision="deadbeef1234",
+    )
+
+    # Local trace.jsonl retains full diagnostic text
+    medlog_trace.JsonlTraceSink(str(tmp_path)).emit(trace)
+    jsonl_row = json.loads((tmp_path / "trace.jsonl").read_text(encoding="utf-8").strip())
+    assert jsonl_row["answer_text"] == secret_shipped
+
+    # Redacted MedLog payloads contain zero clinical text substrings
+    redacted_events = trace.to_medlog_events(content_mode="redacted")
+    serialized = json.dumps(redacted_events)
+    for forbidden in (
+        secret_system,
+        secret_question,
+        secret_draft,
+        secret_shipped,
+        "Jane Doe",
+        "48210",
+    ):
+        assert forbidden not in serialized, f"Leaked {forbidden!r} in redacted MedLog payload"
+
+    start_ev = redacted_events[0][1]
+    assert start_ev["inputs"]["prompt"].startswith("[redacted:sha256:")
+    assert "input_messages" not in start_ev["semantic_context"]
+    assert "system_instructions" not in start_ev["semantic_context"]
+
+    out_ev = redacted_events[-1][1]
+    assert out_ev["output"]["summary"].startswith("[redacted:sha256:")
+    assert ":refs=1]" in out_ev["output"]["summary"]
+    assert "output_messages" not in out_ev["semantic_context"]
+    assert {
+        "role": "input",
+        "reference": "Observation/11111111-2222-4333-8444-555555555555",
+    } in out_ev["semantic_context"]["fhir"]["references"]
+
+
+def test_streaming_sse_and_clinician_feedback_relay(monkeypatch):
+    monkeypatch.setenv("MEDLOG_ENDPOINT", "http://medlog-receiver.test:5000")
+    monkeypatch.setenv("MEDLOG_API_KEY", "test-key")
+    monkeypatch.setenv("MEDLOG_CONTENT_MODE", "redacted")
+    monkeypatch.setenv("HUB_API_KEY", "secret-hub-token")
+
+    received: List[Dict[str, Any]] = []
+    sent_headers: List[Dict[str, str]] = []
+
+    async def fake_post(
+        endpoint: str,
+        api_key: str,
+        events: List[Any],
+        *,
+        timeout_s: float = 5.0,
+        traceparent: Any = None,
+    ) -> None:
+        sent_headers.append({"traceparent": str(traceparent or "")})
+        for path, payload in events:
+            received.append({"path": path, "payload": payload})
+
+    monkeypatch.setattr(medlog_trace, "_post_medlog_events_async", fake_post)
+
+    async def fake_execute_profile(execution: engine.ExecutionRequest):
+        state = engine._State(messages=list(execution.messages))
+        state.answer_text = "Streamed clinical answer [1]."
+        state.references = [{"index": 1, "resourceType": "Observation", "resourceUuid": "obs-1"}]
+        yield "answer_done", engine._stream_payload(
+            state, execution, in_depth={"status": "complete", "answer": ""}
+        )
+        yield "done", engine._stream_payload(
+            state, execution, in_depth={"status": "complete", "answer": ""}
+        )
+
+    monkeypatch.setattr("server.openai_compat.execute_profile", fake_execute_profile)
+
+    async def exercise() -> None:
+        transport = httpx.ASGITransport(app=app)
+        auth = {"Authorization": "Bearer secret-hub-token"}
+        incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            # Unauthorized feedback call rejected with 401
+            unauth = await client.post(
+                "/v1/medlog/feedback",
+                json={
+                    "medlog_run_id": "11111111-1111-4111-8111-111111111111",
+                    "output_event_id": "22222222-2222-4222-8222-222222222222",
+                    "rating": "positive",
+                },
+            )
+            assert unauth.status_code == 401
+
+            # Named product SSE stream includes traceparent header + x_medlog in done event
+            sse_resp = await client.post(
+                "/v1/chat/completions",
+                headers={**auth, "traceparent": incoming_tp},
+                json={
+                    "model": "gemma-4-12b",
+                    "stream": True,
+                    "execution": {"mode": "quick", "preset_id": "quick"},
+                    "messages": [{"role": "user", "content": "Latest VL?"}],
+                },
+            )
+            assert sse_resp.status_code == 200
+            assert sse_resp.headers.get("traceparent") == incoming_tp
+            done_data = None
+            current_event = None
+            for line in sse_resp.text.splitlines():
+                if line.startswith("event: "):
+                    current_event = line.split("event: ", 1)[1].strip()
+                elif line.startswith("data: ") and current_event == "done":
+                    done_data = json.loads(line.split("data: ", 1)[1])
+            assert done_data is not None
+            x_medlog = done_data["x_medlog"]
+            assert x_medlog["traceparent"] == incoming_tp
+
+            # Relay clinician feedback using IDs from SSE x_medlog
+            fb_resp = await client.post(
+                "/v1/medlog/feedback",
+                headers=auth,
+                json={
+                    "medlog_run_id": x_medlog["run_id"],
+                    "output_event_id": x_medlog["output_event_id"],
+                    "rating": "positive",
+                    "comment": "Patient Jane Doe viral load date was accurate.",
+                    "caller_id": "openmrs-chartsearchai",
+                    "user_id": "clinician-7",
+                    "session": "conv-99",
+                    "patient": "pat-uuid-1",
+                    "audit_log_id": "42",
+                    "traceparent": x_medlog["traceparent"],
+                },
+            )
+            assert fb_resp.status_code == 202
+            fb_body = fb_resp.json()
+            assert fb_body["status"] == "accepted"
+            assert fb_body["content_mode"] == "redacted"
+            assert len(fb_body["event_ids"]) == 2
+
+            # Invalid rating rejected with 400
+            bad_resp = await client.post(
+                "/v1/medlog/feedback",
+                headers=auth,
+                json={
+                    "medlog_run_id": x_medlog["run_id"],
+                    "output_event_id": x_medlog["output_event_id"],
+                    "rating": "neutral",
+                },
+            )
+            assert bad_resp.status_code == 400
+
+        await medlog_trace.drain_pending_medlog_tasks()
+
+    asyncio.run(exercise())
+    assert len(received) == 2
+    assert received[0]["path"] == "/event/user-feedback"
+    assert received[0]["payload"]["feedback"] == {"feedback_type": "thumbs", "value": "up"}
+    assert received[1]["payload"]["feedback"]["feedback_type"] == "text"
+    assert received[1]["payload"]["feedback"]["text"].startswith("[redacted:sha256:")
+    assert "Jane Doe" not in json.dumps(received)
+    assert sent_headers[-1]["traceparent"] == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"

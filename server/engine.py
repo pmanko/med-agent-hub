@@ -1423,6 +1423,8 @@ def _stream_payload(
             warning.to_dict() for warning in safety_check.warnings
         ]
     payload["context"] = _context_summary(state)
+    if request.trace_receipt:
+        payload["x_medlog"] = dict(request.trace_receipt)
     return json.dumps(payload)
 
 
@@ -3326,6 +3328,8 @@ async def _execute_stages(
                 payload["safetyWarnings"] = [
                     warning.to_dict() for warning in safety_check.warnings
                 ]
+            if request.trace_receipt:
+                payload["x_medlog"] = dict(request.trace_receipt)
             write_execution_trace(answer_text=str(payload.get("answer") or ""))
             yield "done", json.dumps(payload)
         else:

@@ -21,7 +21,12 @@ from pydantic import BaseModel, Field
 from .config import llm_config
 from .context_sources import ContextSourceError
 from .engine import ExecutionRequest, drain_profile, execute_profile
-from .medlog_trace import mint_turn_receipt
+from .medlog_trace import (
+    MedLogHttpSink,
+    build_clinician_feedback_events,
+    mint_turn_receipt,
+    parse_or_mint_traceparent,
+)
 from .levels_loader import (
     GRATA_MODEL_MAP,
     OPENROUTER_MODEL_MAP,
@@ -50,6 +55,19 @@ class ChatCompletionRequest(BaseModel):
     context: Optional[Dict[str, Any]] = None
     patient: Optional[str] = None
     user: Optional[str] = None
+
+
+class MedLogFeedbackRequest(BaseModel):
+    medlog_run_id: str = Field(..., min_length=1)
+    output_event_id: str = Field(..., min_length=1)
+    rating: str = Field(..., min_length=1)
+    comment: Optional[str] = Field(default=None, max_length=2000)
+    caller_id: Optional[str] = None
+    user_id: Optional[str] = None
+    session: Optional[str] = None
+    patient: Optional[str] = None
+    audit_log_id: Optional[str] = None
+    traceparent: Optional[str] = None
 
 
 _SENSITIVE_METADATA_KEYS = {
@@ -406,24 +424,35 @@ def _completion_envelope(
     return envelope
 
 
-def _sse_stream(model: str, content: str):
+def _sse_stream(
+    model: str,
+    content: str,
+    medlog_receipt: Optional[Mapping[str, Any]] = None,
+):
     """Emit one buffered OpenAI-compatible content delta."""
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
 
-    def chunk(delta: Dict[str, Any], finish: Optional[str]) -> str:
-        body = {
+    def chunk(
+        delta: Dict[str, Any],
+        finish: Optional[str],
+        *,
+        include_medlog: bool = False,
+    ) -> str:
+        body: Dict[str, Any] = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
+        if include_medlog and medlog_receipt:
+            body["x_medlog"] = dict(medlog_receipt)
         return f"data: {json.dumps(body)}\n\n"
 
     yield chunk({"role": "assistant"}, None)
     yield chunk({"content": content}, None)
-    yield chunk({}, "stop")
+    yield chunk({}, "stop", include_medlog=True)
     yield "data: [DONE]\n\n"
 
 
@@ -615,7 +644,9 @@ async def chat_completions(
     if req.stream:
         headers = {"traceparent": traceparent} if traceparent else {}
         return StreamingResponse(
-            _sse_stream(model_label, content),
+            _sse_stream(
+                model_label, content, medlog_receipt=execution.trace_receipt
+            ),
             media_type="text/event-stream",
             headers=headers,
         )
@@ -624,3 +655,47 @@ async def chat_completions(
     return _completion_envelope(
         model_label, content, medlog_receipt=execution.trace_receipt
     )
+
+
+@router.post("/v1/medlog/feedback", status_code=202)
+async def relay_medlog_feedback(
+    req: MedLogFeedbackRequest,
+    request: Request,
+    response: Response,
+) -> Dict[str, Any]:
+    """Relay clinician thumbs/comment ratings asynchronously to MedLog /event/user-feedback."""
+    sink = MedLogHttpSink.from_env()
+    header_tp = request.headers.get("traceparent")
+    tp, _, _ = parse_or_mint_traceparent(req.traceparent or header_tp)
+    response.headers["traceparent"] = tp
+    try:
+        events = build_clinician_feedback_events(
+            medlog_run_id=req.medlog_run_id,
+            output_event_id=req.output_event_id,
+            rating=req.rating,
+            comment=req.comment,
+            user_id=req.user_id,
+            caller_id=req.caller_id or "openmrs-chartsearchai",
+            session_id=req.session,
+            patient_id=req.patient,
+            audit_log_id=req.audit_log_id,
+            content_mode=sink.content_mode,
+        )
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_medlog_feedback",
+                "message": str(error),
+            },
+        ) from error
+
+    sink.emit_events(events, traceparent=tp)
+    return {
+        "status": "accepted" if sink.enabled else "noop",
+        "medlog_run_id": events[0][1]["run_id"],
+        "output_event_id": events[0][1]["parent_event_id"],
+        "event_ids": [ev[1]["event_id"] for ev in events],
+        "content_mode": sink.content_mode,
+        "traceparent": tp,
+    }
