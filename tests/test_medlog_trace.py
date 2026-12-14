@@ -16,7 +16,7 @@ from server.main import app
 def _sample_turn_trace(
     *,
     patient: str = "patient-42",
-    lineage_run_id: str = "exp-run-001",
+    lineage_run_id: str = "33333333-3333-4333-8333-333333333333",
     original_answer: str = "Draft CD4 was 120 [1].",
     shipped_answer: str = "CD4 count was 120 cells/mm3 on 2026-05-01 [1].",
 ) -> medlog_trace.TurnTrace:
@@ -125,7 +125,7 @@ def test_turn_trace_projects_medlog_events_with_gate_rewrite_and_jsonl(tmp_path)
     assert start_ev["semantic_context"]["input_messages"] == [
         {"role": "user", "parts": [{"type": "text", "content": "What is the latest CD4 count?"}]}
     ]
-    assert start_ev["semantic_context"]["lineage"]["run_id"] == "exp-run-001"
+    assert start_ev["semantic_context"]["lineage"]["run_id"] == "33333333-3333-4333-8333-333333333333"
 
     ctx_ev = next(ev for _, ev in artifact_events if ev["artifact"]["description"].startswith("hub_step:context"))
     assert ctx_ev["parent_event_id"] == trace.start_event_id

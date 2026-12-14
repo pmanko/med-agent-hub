@@ -501,11 +501,13 @@ def build_turn_trace(
         else None
     )
     raw_lineage = ctx.get("lineage_run_id")
-    lineage_run_id = (
-        str(raw_lineage).strip()
-        if raw_lineage is not None and str(raw_lineage).strip()
-        else None
-    )
+    lineage_run_id: Optional[str] = None
+    if raw_lineage is not None and str(raw_lineage).strip():
+        candidate = str(raw_lineage).strip()
+        try:
+            lineage_run_id = str(uuid.UUID(candidate))
+        except ValueError:
+            lineage_run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, candidate))
     raw_patient = ctx.get("patient")
     patient_id = (
         str(raw_patient).strip()
