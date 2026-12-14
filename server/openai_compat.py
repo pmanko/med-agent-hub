@@ -14,13 +14,14 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import llm_config
 from .context_sources import ContextSourceError
 from .engine import ExecutionRequest, drain_profile, execute_profile
+from .medlog_trace import mint_turn_receipt
 from .levels_loader import (
     GRATA_MODEL_MAP,
     OPENROUTER_MODEL_MAP,
@@ -48,6 +49,7 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     context: Optional[Dict[str, Any]] = None
     patient: Optional[str] = None
+    user: Optional[str] = None
 
 
 _SENSITIVE_METADATA_KEYS = {
@@ -324,16 +326,36 @@ def _model_label(req: ChatCompletionRequest) -> str:
     return req.model
 
 
-def _request_for(req: ChatCompletionRequest, profile: Profile) -> ExecutionRequest:
+def _request_for(
+    req: ChatCompletionRequest,
+    profile: Profile,
+    http_request: Optional[Request] = None,
+) -> ExecutionRequest:
+    ctx: Dict[str, Any] = dict(req.context or {})
+    header_tp = (
+        http_request.headers.get("traceparent")
+        if http_request is not None
+        else None
+    )
+    receipt = mint_turn_receipt(
+        traceparent=str(header_tp or ctx.get("traceparent") or "") or None
+    )
+    ctx["traceparent"] = receipt["traceparent"]
+    ctx["medlog_ids"] = dict(receipt)
+    if req.user and not ctx.get("user"):
+        ctx["user"] = req.user
+    if req.patient and not ctx.get("patient"):
+        ctx["patient"] = req.patient
     return ExecutionRequest(
         profile=profile,
         messages=req.messages,
         response_format=req.response_format,
         temperature=req.temperature,
         max_tokens=req.max_tokens,
-        context=req.context,
+        context=ctx,
         patient=req.patient,
         model_label=_model_label(req),
+        trace_receipt=receipt,
     )
 
 
@@ -360,8 +382,12 @@ def _require_product_profile(req: ChatCompletionRequest, profile: Profile) -> No
         )
 
 
-def _completion_envelope(model: str, content: str) -> Dict[str, Any]:
-    return {
+def _completion_envelope(
+    model: str,
+    content: str,
+    medlog_receipt: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    envelope: Dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -375,6 +401,9 @@ def _completion_envelope(model: str, content: str) -> Dict[str, Any]:
         ],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
+    if medlog_receipt:
+        envelope["x_medlog"] = dict(medlog_receipt)
+    return envelope
 
 
 def _sse_stream(model: str, content: str):
@@ -560,17 +589,22 @@ def _resolve_chat_profile(req: ChatCompletionRequest) -> Profile:
 async def chat_completions(
     req: ChatCompletionRequest,
     request: Request,
+    response: Response,
 ):
     profile = _resolve_chat_profile(req)
 
     _require_product_profile(req, profile)
-    execution = _request_for(req, profile)
+    execution = _request_for(req, profile, request)
+    traceparent = str(execution.trace_receipt.get("traceparent") or "")
     if req.stream and profile.staged:
         execution = replace(execution, is_disconnected=request.is_disconnected)
+        headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        if traceparent:
+            headers["traceparent"] = traceparent
         return StreamingResponse(
             _named_sse(execute_profile(execution)),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=headers,
         )
 
     try:
@@ -579,8 +613,14 @@ async def chat_completions(
         raise _context_error(error) from error
     model_label = execution.model_label or req.model
     if req.stream:
+        headers = {"traceparent": traceparent} if traceparent else {}
         return StreamingResponse(
             _sse_stream(model_label, content),
             media_type="text/event-stream",
+            headers=headers,
         )
-    return _completion_envelope(model_label, content)
+    if traceparent:
+        response.headers["traceparent"] = traceparent
+    return _completion_envelope(
+        model_label, content, medlog_receipt=execution.trace_receipt
+    )

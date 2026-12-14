@@ -27,7 +27,7 @@ from typing import (
 import httpx
 
 from . import team as stages
-from . import temporal, terminology
+from . import medlog_trace, temporal, terminology
 from .config import (
     EXPERT_DRY_MULTIPLIER,
     ORCHESTRATOR_DRY_MULTIPLIER,
@@ -73,6 +73,7 @@ class ExecutionRequest:
     source_registry: Optional[SourceRegistry] = None
     token_counter: Optional[TokenCounter] = None
     context_selector: Optional[ContextSelector] = None
+    trace_receipt: Dict[str, Any] = field(default_factory=dict)
 
 
 def _chart_answer_response_format() -> Dict[str, Any]:
@@ -1674,6 +1675,14 @@ async def _execute_stages(
     budget_policy: Optional[stages.ChatBudgetPolicy] = None,
 ) -> AsyncIterator[Tuple[str, str]]:
     """Execute the profile stage list and emit public phase events as stages complete."""
+    turn_started_iso = medlog_trace._utc_now_iso()
+    turn_started_perf = time.perf_counter()
+    if not request.trace_receipt:
+        raw_tp = (
+            str((request.context or {}).get("traceparent") or "") or None
+        )
+        request.trace_receipt.update(medlog_trace.mint_turn_receipt(traceparent=raw_tp))
+
     state = _State(messages=[dict(message) for message in request.messages])
     state.steps.append(
         {"role": "conversation_history", **_conversation_history_summary(request.messages)}
@@ -1723,7 +1732,16 @@ async def _execute_stages(
                     "token_counter": stats() if callable(stats) else None,
                 }
             )
-        stages._write_trace(
+        ended_iso = medlog_trace._utc_now_iso()
+        latency_ms = max(0, round((time.perf_counter() - turn_started_perf) * 1000))
+        enriched_context: Dict[str, Any] = dict(request.context or {})
+        enriched_context["medlog_ids"] = dict(request.trace_receipt)
+        enriched_context["started_at"] = turn_started_iso
+        enriched_context["ended_at"] = ended_iso
+        enriched_context["latency_ms"] = latency_ms
+        if request.patient and not enriched_context.get("patient"):
+            enriched_context["patient"] = request.patient
+        emitted = stages._write_trace(
             request.profile.id,
             state.messages,
             orchestrator=request.profile.models.get("orchestrator"),
@@ -1747,7 +1765,7 @@ async def _execute_stages(
             ),
             answer_validation=state.answer_validation,
             context_summary=_context_summary(state),
-            request_context=request.context,
+            request_context=enriched_context,
             indepth_temporal_gate=state.indepth_gate,
             final_references=state.references,
             sampling={
@@ -1761,6 +1779,16 @@ async def _execute_stages(
                 ),
             },
         )
+        if isinstance(emitted, medlog_trace.TurnTrace):
+            request.trace_receipt.update(
+                {
+                    "run_id": emitted.medlog_run_id,
+                    "start_event_id": emitted.start_event_id,
+                    "output_event_id": emitted.output_event_id,
+                    "medlog_version": medlog_trace.MEDLOG_VERSION,
+                    "traceparent": emitted.traceparent,
+                }
+            )
 
     try:
         async with httpx.AsyncClient() as client:

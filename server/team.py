@@ -26,7 +26,7 @@ from typing import (
 
 import httpx
 
-from . import ddi_client, drug_safety, model_provisioner, router_memory, temporal
+from . import ddi_client, drug_safety, medlog_trace, model_provisioner, router_memory, temporal
 from .config import EXPERT_DRY_MULTIPLIER, llm_config, resolve_hub_build_revision
 from .context_sources import (
     CHART_MARKER,
@@ -4402,58 +4402,47 @@ def _write_trace(
     request_context: Optional[Mapping[str, Any]] = None,
     indepth_temporal_gate: Optional[Dict[str, Any]] = None,
     final_references: Optional[List[Dict[str, Any]]] = None,
-) -> None:
-    """Append one per-turn reasoning-trace line — the structured package a client renders (the
-    SHIPPED answer + in-depth claims + per-section confidence + the ordered call steps). Best-effort:
-    never raises (a trace-write failure must never break a turn)."""
+) -> Optional[medlog_trace.TurnTrace]:
+    """Build one canonical ``TurnTrace`` and fan out to pluggable trace sinks.
+
+    Best-effort: never raises (a trace-write failure must never break a turn).
+    """
     try:
-        question = ""
-        for m in reversed(messages):
-            if m.get("role") == "user":
-                c = m.get("content")
-                question = c if isinstance(c, str) else json.dumps(c)
-                break
-        request_context = request_context or {}
-        correlation = {
-            key: str(request_context.get(key))
-            for key in ("session", "request_id", "message_id")
-            if request_context.get(key) is not None
-            and str(request_context.get(key)).strip()
-        }
-        entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "level_id": level_id,
-            "question": question[:2000],
-            "correlation": correlation,
-            "reference_date": reference_date,
-            "models": {
-                "orchestrator": orchestrator,
-                "expert": expert,
-                "synthesizer": synthesizer,
-                "validator": validator,
-            },
-            "sampling": sampling or {},
-            "hub_revision": resolve_hub_build_revision(),
-            "answer_text": answer_text,
-            "in_depth_claims": in_depth_claims or [],
-            "answer_confidence": answer_confidence,
-            "indepth_confidence": indepth_confidence,
-            "temporal_facts_summary": temporal.compact_temporal_facts_summary(
+        trace = medlog_trace.build_turn_trace(
+            level_id=level_id,
+            messages=messages,
+            orchestrator=orchestrator,
+            expert=expert,
+            synthesizer=synthesizer,
+            validator=validator,
+            steps=steps,
+            answer_confidence=answer_confidence,
+            indepth_confidence=indepth_confidence,
+            answer_text=answer_text,
+            in_depth_claims=in_depth_claims,
+            reference_date=reference_date,
+            temporal_facts_summary=temporal.compact_temporal_facts_summary(
                 temporal_facts
             ),
-            "temporal_gate": temporal_gate,
-            "indepth_temporal_gate": indepth_temporal_gate,
-            "original_answer_text": original_answer_text,
-            "answer_validation": answer_validation,
-            "context": context_summary,
-            "final_references": final_references or [],
-            "steps": steps,
-        }
-        os.makedirs(_TRACE_DIR, exist_ok=True)
-        with open(os.path.join(_TRACE_DIR, "trace.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
+            temporal_gate=temporal_gate,
+            original_answer_text=original_answer_text,
+            answer_validation=answer_validation,
+            sampling=sampling,
+            context_summary=context_summary,
+            request_context=request_context,
+            indepth_temporal_gate=indepth_temporal_gate,
+            final_references=final_references,
+            hub_revision=resolve_hub_build_revision(),
+        )
+        for sink in (
+            medlog_trace.JsonlTraceSink(_TRACE_DIR),
+            medlog_trace.MedLogHttpSink.from_env(),
+        ):
+            sink.emit(trace)
+        return trace
     except Exception as e:  # pragma: no cover - defensive
         logger.warning("trace write failed (non-fatal): %s", e)
+        return None
 
 
 async def _gather_evidence(
