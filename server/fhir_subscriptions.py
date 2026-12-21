@@ -148,7 +148,7 @@ def _extract_patient_id(observation: Mapping[str, Any]) -> Optional[str]:
 
 
 def classify_lab_observation(observation: Mapping[str, Any]) -> Dict[str, Any]:
-    """Deterministic sub-millisecond System-1 screening for newly released HIV labs."""
+    """Deterministic sub-millisecond threshold screening for newly released HIV labs."""
     loinc, ciel, text = _extract_codes(observation)
     lower_text = text.lower()
     num_val, unit = _extract_numeric_value(observation)
@@ -350,16 +350,16 @@ async def _handle_lab_triage(
     }
 
     stages._write_trace(
-        "lab-laya-subscription-triage",
+        "lab-threshold-subscription-triage",
         [{"role": "user", "content": f"FHIR Subscription lab triage for Observation/{obs_id}"}],
         orchestrator=None,
         expert=None,
-        synthesizer="laya-lab-triage-v1",
+        synthesizer="deterministic-lab-threshold-v1",
         validator=None,
         steps=[
             {
-                "role": "laya_verify",
-                "model": "laya-lab-triage-v1",
+                "role": "deterministic_triage",
+                "model": "deterministic-lab-threshold-v1",
                 "verdict": screening["classification"],
                 "status": screening["severity"],
                 "elapsed_ms": latency_ms,

@@ -63,6 +63,7 @@ _EXPLANATION_ROLES = frozenset(
         "table_contract",
         "agreement",
         "laya_verify",
+        "deterministic_triage",
         "substance_check",
     }
 )

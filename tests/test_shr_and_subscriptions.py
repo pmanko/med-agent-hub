@@ -297,7 +297,7 @@ def test_subscription_lab_triage_screens_fast_and_emits_medlog_trace(
     trace_lines = (tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(trace_lines) == 1
     row = json.loads(trace_lines[0])
-    assert row["level_id"] == "lab-laya-subscription-triage"
+    assert row["level_id"] == "lab-threshold-subscription-triage"
     assert row["medlog"]["run_id"] == run_id
     assert row["final_references"] == [
         {"resourceType": "Observation", "resourceUuid": OBS_ID}

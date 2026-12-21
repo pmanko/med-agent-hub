@@ -79,6 +79,7 @@ Low-level legs are callable but are not advertised by `GET /v1/models`. Unknown 
 
 - inline numbered chart context;
 - optional Querystore patient records;
+- optional Central HAPI FHIR v8 Shared Health Record (`ShrFhirSource`, `SHR_FHIR_BASE_URL`) supporting longitudinal records, HL7 IPS `Patient/$summary`, pending `Task`/`ServiceRequest` disambiguation, and WHO SMART L3 CQL (`PlanDefinition/$apply`);
 - optional static clinical knowledge-base results.
 
 Querystore is not a startup dependency. Inline requests work without it, and alternate sources can implement the same `ContextSource` contract. A caller can request a source list with `context.sources`; otherwise the hub selects one patient source or the inline chart. Team gather profiles add static knowledge as a supplemental source in the same evidence ledger, so KB facts retain stable provenance and citation mappings instead of traveling through a parallel context path.
@@ -182,6 +183,9 @@ Interaction rules preserve their source-assigned `severity`. `DRUG_SAFETY_MIN_IN
 
 - `POST /v1/chat/completions`: blocking or staged streaming profile execution (returns W3C `traceparent` header and `x_medlog` receipt).
 - `POST /v1/medlog/feedback`: asynchronous clinician thumbs/comment relay to `MedLog v0.1` `/event/user-feedback` (`202 Accepted`; guarded by `HUB_API_KEY` when configured; no-op when `MEDLOG_ENDPOINT` is unset).
+- `POST /v1/fhir/subscriptions/lab-triage` (and `PUT /v1/fhir/subscriptions/lab-triage/{resource_type}/{resource_id}`): FHIR R4 REST-hook receiver for newly released laboratory `Observation`/`DiagnosticReport` resources from the Central SHR (`HUB_SUBSCRIPTION_TOKEN` optional auth). Runs deterministic sub-millisecond viral-load and CrAg threshold screening (`deterministic-lab-threshold-v1`), emits a `MedLog v0.1` turn trace, and stores alerts in memory.
+- `GET /v1/fhir/alerts`: lists recent lab-triage alerts (optional `?patient=<id>` filter).
+- `GET /v1/fhir/shr/patients/{patient_id}/context`: returns the assembled Central SHR summary, pending `Task`s, and optional WHO SMART L3 CQL `PlanDefinition/$apply` evaluation (`SHR_DEFAULT_CQL_PLAN_DEFINITION`) for a patient.
 - `GET /v1/models`: configured profile metadata, availability, validation capability,
   exact context requirements, at most one hub-selected available default marker,
   and a versioned top-level `backend` inventory (`catalog_reachable` plus exact
@@ -257,6 +261,8 @@ server/
   levels_loader.py     profile compiler and dynamic leg parser
   medlog_trace.py      canonical TurnTrace, JsonlTraceSink, MedLogHttpSink, and PHI redaction
   context_sources.py   sources, ledger, exact budgets, deterministic selector
+  shr_client.py        Central HAPI FHIR v8 SHR client ($summary, Task/ServiceRequest, CQL $apply)
+  fhir_subscriptions.py FHIR REST-hook lab-triage receiver, deterministic screening, and alerts API
   temporal.py          temporal facts and deterministic gates
   team.py              reusable answer/review/gather/grounding stage helpers
   drug_safety.py       deterministic dosing, interaction, and contraindication checks
