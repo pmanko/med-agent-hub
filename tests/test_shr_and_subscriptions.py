@@ -305,7 +305,8 @@ def test_subscription_lab_triage_screens_fast_and_emits_medlog_trace(
 
     paths = [path for path, _payload in emitted]
     assert "/event/inference-start" in paths
-    assert "/event/model-output" in paths
+    assert "/event/internal-artifact" in paths
+    assert "/event/human-output" in paths
     start_payload = next(p for path, p in emitted if path == "/event/inference-start")
     refs = start_payload["semantic_context"]["fhir"]["references"]
     assert {"role": "target", "reference": f"Patient/{PATIENT_ID}"} in refs
@@ -343,6 +344,6 @@ def test_subscription_lab_triage_redacts_under_redacted_mode(
         assert resp.json()["alert"]["classification"] == "crag_positive_urgent"
         assert resp.json()["alert"]["severity"] == "critical"
 
-    output_payload = next(p for path, p in emitted if path == "/event/model-output")
+    output_payload = next(p for path, p in emitted if path == "/event/human-output")
     assert "crag_positive_urgent" not in json.dumps(output_payload)
     assert "[redacted:sha256:" in json.dumps(output_payload)
