@@ -308,9 +308,13 @@ def test_subscription_lab_triage_screens_fast_and_emits_medlog_trace(
     assert "/event/internal-artifact" in paths
     assert "/event/human-output" in paths
     start_payload = next(p for path, p in emitted if path == "/event/inference-start")
-    refs = start_payload["semantic_context"]["fhir"]["references"]
-    assert {"role": "target", "reference": f"Patient/{PATIENT_ID}"} in refs
-    assert {"role": "input", "reference": f"Observation/{OBS_ID}"} in refs
+    start_refs = start_payload["semantic_context"]["fhir"]["references"]
+    assert {"role": "target", "reference": f"Patient/{PATIENT_ID}"} in start_refs
+
+    out_payload = next(p for path, p in emitted if path == "/event/human-output")
+    out_refs = out_payload["semantic_context"]["fhir"]["references"]
+    assert {"role": "target", "reference": f"Patient/{PATIENT_ID}"} in out_refs
+    assert {"role": "input", "reference": f"Observation/{OBS_ID}"} in out_refs
 
 
 def test_subscription_lab_triage_redacts_under_redacted_mode(
