@@ -1096,6 +1096,12 @@ async def _prepare_context(request: ExecutionRequest, state: _State) -> None:
                 sources=tuple(str(item) for item in requested_sources),
                 supplemental_sources=request.profile.supplemental_sources,
                 question=stages._latest_user_text(state.messages),
+                cql_plan_definition=(
+                    str(context["cql_plan_definition"]).strip()
+                    if "cql_plan_definition" in context
+                    and context["cql_plan_definition"] is not None
+                    else None
+                ),
             )
         )
     except ContextSourceError:

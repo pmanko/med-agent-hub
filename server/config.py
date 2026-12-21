@@ -131,8 +131,24 @@ class QueryStoreConfig:
         return any(values) and not all(values)
 
 
+@dataclass(frozen=True)
+class ShrConfig:
+    """Optional Central HAPI FHIR v8 Shared Health Record (SHR) source."""
+
+    base_url: str = os.getenv("SHR_FHIR_BASE_URL", "")
+    default_plan_definition: str = os.getenv(
+        "SHR_DEFAULT_CQL_PLAN_DEFINITION", "who-smart-hiv-viral-load-l3"
+    )
+    timeout_seconds: float = float(os.getenv("SHR_FHIR_TIMEOUT_SECONDS", "30"))
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.base_url.strip())
+
+
 llm_config = LLMConfig()
 querystore_config = QueryStoreConfig()
+shr_config = ShrConfig()
 
 
 SYNTH_REPEAT_PENALTY = float(os.getenv("SYNTH_REPEAT_PENALTY", "1.15"))
@@ -198,4 +214,8 @@ def validate_config() -> None:
         raise ValueError(
             "QUERYSTORE_BASE_URL, QUERYSTORE_USERNAME, and QUERYSTORE_PASSWORD "
             "must be set together; leave all three empty to disable Querystore."
+        )
+    if shr_config.timeout_seconds <= 0:
+        raise ValueError(
+            "SHR_FHIR_TIMEOUT_SECONDS must be a positive number of seconds."
         )
