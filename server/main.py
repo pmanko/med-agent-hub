@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from . import model_provisioner
 from .config import llm_config, validate_config
+from .fhir_subscriptions import router as fhir_subscriptions_router
 from .generic_role import router as generic_role_router
 from .levels_loader import (
     validate_catalyst_query_profiles,
@@ -35,6 +36,7 @@ validate_profiles()
 validate_catalyst_query_profiles()
 
 _PUBLIC_PATHS = frozenset({"/", "/health"})
+_PUBLIC_PATH_PREFIXES = ("/v1/fhir/subscriptions/lab-triage",)
 
 
 async def _preload_local_models(aliases: list[str]) -> None:
@@ -87,6 +89,10 @@ async def enforce_optional_hub_api_key(request, call_next):
         expected_key
         and request.method != "OPTIONS"
         and request.url.path not in _PUBLIC_PATHS
+        and not any(
+            request.url.path == prefix or request.url.path.startswith(f"{prefix}/")
+            for prefix in _PUBLIC_PATH_PREFIXES
+        )
     ):
         auth_header = (request.headers.get("authorization") or "").strip()
         prefix, _, provided = auth_header.partition(" ")
@@ -141,3 +147,4 @@ def health_check():
 
 app.include_router(openai_router)
 app.include_router(generic_role_router)
+app.include_router(fhir_subscriptions_router)

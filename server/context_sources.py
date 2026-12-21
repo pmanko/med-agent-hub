@@ -26,7 +26,7 @@ import httpx
 
 from . import kb, model_provisioner, terminology, tokenizers_registry
 from .chart_serializer import render_chart
-from .config import llm_config, querystore_config
+from .config import llm_config, querystore_config, shr_config
 from .levels_loader import resolve_backend_model
 from .patient_ledger_cache import PatientLedgerCache, default_patient_ledger_cache
 from .querystore_client import (
@@ -35,6 +35,7 @@ from .querystore_client import (
     QueryStoreClient,
 )
 from .ranked_candidates import resolve_ranked_hits_with_retry
+from .shr_client import ShrFhirClient
 
 from med_agent_core.context_selection import CHART_MARKER
 _CHART_LINE = re.compile(r"^\[(\d+)]\s*(.*)$")
@@ -191,6 +192,7 @@ class ContextRequest:
     question: str = ""
     chart_codes: Tuple[str, ...] = ()
     chart_terms: Tuple[str, ...] = ()
+    cql_plan_definition: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -823,6 +825,411 @@ class QueryStoreSource:
         }
 
 
+_PENDING_TASK_STATUSES = frozenset(
+    {"in-progress", "requested", "ready", "accepted", "received"}
+)
+
+
+def _iso_day(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text[:10]
+    return None
+
+
+def _coding_label(concept: Any) -> tuple[str, str]:
+    if not isinstance(concept, Mapping):
+        return ("Unknown", "")
+    display = str(concept.get("text") or "").strip()
+    code_label = ""
+    for coding in concept.get("coding") or []:
+        if not isinstance(coding, Mapping):
+            continue
+        code = str(coding.get("code") or "").strip()
+        system = str(coding.get("system") or "").strip()
+        c_disp = str(coding.get("display") or "").strip()
+        if not display and c_disp:
+            display = c_disp
+        if code and not code_label:
+            if "loinc.org" in system.lower():
+                code_label = f"LOINC:{code}"
+            elif "ciel" in system.lower() or "openmrs" in system.lower():
+                code_label = f"CIEL:{code}"
+            else:
+                code_label = code
+    return (display or code_label or "Clinical item", code_label)
+
+
+def _format_shr_obs_value(resource: Mapping[str, Any]) -> str:
+    vq = resource.get("valueQuantity")
+    if isinstance(vq, Mapping) and vq.get("value") is not None:
+        unit = str(vq.get("unit") or vq.get("code") or "").strip()
+        return f"{vq['value']} {unit}".strip()
+    vcc = resource.get("valueCodeableConcept")
+    if isinstance(vcc, Mapping):
+        lbl, _ = _coding_label(vcc)
+        return lbl
+    if resource.get("valueString") is not None:
+        return str(resource.get("valueString")).strip()
+    if isinstance(resource.get("valueBoolean"), bool):
+        return "Yes" if resource["valueBoolean"] else "No"
+    return "recorded"
+
+
+def _is_outside_facility_record(
+    resource: Mapping[str, Any], org_names: Mapping[str, str]
+) -> tuple[bool, str]:
+    performer_name = ""
+    for perf in resource.get("performer") or []:
+        if not isinstance(perf, Mapping):
+            continue
+        ref = str(perf.get("reference") or "").strip()
+        disp = str(perf.get("display") or "").strip()
+        if not disp and ref:
+            disp = org_names.get(ref, "") or org_names.get(ref.split("/")[-1], "")
+        if disp:
+            performer_name = disp
+        if "outside" in ref.lower() or "outside" in disp.lower() or "referring" in disp.lower():
+            return True, performer_name or "Outside Referring CCC Facility"
+    for note in resource.get("note") or []:
+        text = str((note or {}).get("text") or "").lower() if isinstance(note, Mapping) else ""
+        if "outside-facility" in text or "outside facility" in text or "transfer-in" in text:
+            return True, performer_name or "Outside Referring CCC Facility"
+    return False, performer_name
+
+
+def _extract_cql_actions(result: Mapping[str, Any]) -> List[Dict[str, str]]:
+    actions: List[Dict[str, str]] = []
+    resources: List[Mapping[str, Any]] = []
+    rt = result.get("resourceType")
+    if rt == "Bundle":
+        for entry in result.get("entry") or []:
+            if isinstance(entry, Mapping) and isinstance(entry.get("resource"), Mapping):
+                resources.append(entry["resource"])
+    else:
+        resources.append(result)
+        for item in result.get("contained") or []:
+            if isinstance(item, Mapping):
+                resources.append(item)
+        for item in result.get("_resolved_activities") or []:
+            if isinstance(item, Mapping):
+                resources.append(item)
+
+    seen_titles: set[tuple[str, str]] = set()
+    for res in resources:
+        res_type = str(res.get("resourceType") or "")
+        if res_type == "RequestGroup":
+            for act in res.get("action") or []:
+                if not isinstance(act, Mapping):
+                    continue
+                title = str(act.get("title") or "").strip()
+                desc = str(act.get("description") or "").strip()
+                if title or desc:
+                    key = (title, desc)
+                    if key not in seen_titles:
+                        seen_titles.add(key)
+                        actions.append({"title": title or "Recommendation", "description": desc})
+        elif res_type == "CarePlan":
+            for act in res.get("activity") or []:
+                if not isinstance(act, Mapping):
+                    continue
+                detail = act.get("detail")
+                if isinstance(detail, Mapping):
+                    title, _ = _coding_label(detail.get("code"))
+                    desc = str(detail.get("description") or "").strip()
+                    if title != "Unknown" or desc:
+                        key = (title, desc)
+                        if key not in seen_titles:
+                            seen_titles.add(key)
+                            actions.append({"title": title, "description": desc})
+            if not actions and res.get("description"):
+                desc = str(res.get("description")).strip()
+                actions.append({"title": str(res.get("title") or "CarePlan"), "description": desc})
+        elif res_type == "ServiceRequest":
+            title, _ = _coding_label(res.get("code"))
+            desc = str(res.get("intent") or "order")
+            if title and title != "Unknown":
+                key = (title, desc)
+                if key not in seen_titles:
+                    seen_titles.add(key)
+                    actions.append({"title": title, "description": desc})
+    return actions
+
+
+class ShrFhirSource:
+    """Central HAPI FHIR v8 SHR evidence source (Tasks, IPS $summary, SMART L3 CQL)."""
+
+    name = "shr"
+    priority = 50
+    supports_patient = True
+
+    def __init__(
+        self,
+        client: ShrFhirClient,
+        *,
+        default_plan_definition: str = "who-smart-hiv-viral-load-l3",
+    ) -> None:
+        self.client = client
+        self.default_plan_definition = default_plan_definition.strip()
+
+    async def fetch(self, request: ContextRequest) -> EvidenceLedger:
+        if not request.patient:
+            raise ContextSourceError(
+                "context_source_unavailable",
+                "Central SHR requires a patient identifier.",
+                source=self.name,
+            )
+        patient_id = request.patient.strip()
+        records: list[EvidenceRecord] = []
+        solo_source = not request.sources or set(request.sources) == {self.name}
+
+        # 1. Task status disambiguation (pending vs. never-ordered labs)
+        try:
+            tasks = await self.client.fetch_patient_tasks(patient_id)
+        except Exception as exc:
+            raise ContextSourceError(
+                "context_source_failed",
+                f"Central SHR could not retrieve Tasks for patient {patient_id!r}: {exc}",
+                source=self.name,
+            ) from exc
+
+        pending_task_count = 0
+        for task in tasks:
+            task_id = str(task.get("id") or "").strip()
+            if not task_id:
+                continue
+            status = str(task.get("status") or "unknown").strip().lower()
+            is_pending = status in _PENDING_TASK_STATUSES
+            if is_pending:
+                pending_task_count += 1
+            sr = task.get("_resolved_service_request") or {}
+            sr_code = sr.get("code") or task.get("code") or {}
+            test_display, code_label = _coding_label(sr_code)
+            if test_display == "Unknown":
+                test_display = str(task.get("description") or "Laboratory test").strip()
+            date_iso = _iso_day(task.get("authoredOn") or sr.get("authoredOn") or task.get("lastModified"))
+            date_prefix = f"({date_iso}) " if date_iso else ""
+            code_suffix = f" ({code_label})" if code_label else ""
+            explanation = (
+                "active order pending regional lab fulfillment (ordered, not yet resulted)"
+                if is_pending
+                else f"laboratory task status is {status}"
+            )
+            text = f"{date_prefix}Central SHR Lab Task [status={status}]: {test_display}{code_suffix} — {explanation}."
+            records.append(
+                EvidenceRecord(
+                    stable_id=f"shr:Task:{task_id}",
+                    source=self.name,
+                    source_priority=self.priority,
+                    resource_type="Task",
+                    resource_uuid=task_id,
+                    date=date_iso,
+                    clinical_date=date_iso,
+                    date_kind="clinical_event" if date_iso else None,
+                    text=text,
+                    mandatory=is_pending,
+                    metadata={"title": f"SHR Task ({status}): {test_display}"},
+                    raw={k: v for k, v in task.items() if not k.startswith("_")},
+                )
+            )
+
+        # 2. IPS Patient/$summary reconciliation (outside transfer-in records)
+        try:
+            summary_bundle = await self.client.fetch_patient_summary(patient_id)
+        except Exception as exc:
+            raise ContextSourceError(
+                "context_source_failed",
+                f"Central SHR could not retrieve Patient/$summary for {patient_id!r}: {exc}",
+                source=self.name,
+            ) from exc
+
+        entries = [
+            e["resource"]
+            for e in (summary_bundle.get("entry") or [])
+            if isinstance(e, Mapping) and isinstance(e.get("resource"), Mapping)
+        ]
+        org_names: dict[str, str] = {}
+        for res in entries:
+            if res.get("resourceType") == "Organization":
+                oid = str(res.get("id") or "").strip()
+                oname = str(res.get("name") or "").strip()
+                if oid and oname:
+                    org_names[oid] = oname
+                    org_names[f"Organization/{oid}"] = oname
+
+        outside_count = 0
+        recent_summary_items: list[EvidenceRecord] = []
+        for res in entries:
+            rt = str(res.get("resourceType") or "")
+            rid = str(res.get("id") or "").strip()
+            if rt == "Composition":
+                sections = [
+                    str(sec.get("title") or "").strip()
+                    for sec in (res.get("section") or [])
+                    if isinstance(sec, Mapping) and sec.get("title")
+                ]
+                comp_date = _iso_day(res.get("date"))
+                date_prefix = f"({comp_date}) " if comp_date else ""
+                sec_text = ", ".join(sections[:8]) if sections else "clinical summary"
+                records.append(
+                    EvidenceRecord(
+                        stable_id=f"shr:ips:Composition:{rid or patient_id}",
+                        source=self.name,
+                        source_priority=self.priority,
+                        resource_type="Composition",
+                        resource_uuid=rid or patient_id,
+                        date=comp_date,
+                        clinical_date=comp_date,
+                        date_kind="administrative" if comp_date else None,
+                        text=(
+                            f"{date_prefix}Central SHR IPS Patient/$summary: "
+                            f"{len(entries)} consolidated entries across sections: {sec_text}."
+                        ),
+                        mandatory=True,
+                        metadata={"title": "Central SHR IPS Patient/$summary"},
+                        raw=dict(res),
+                    )
+                )
+                continue
+
+            if rt not in {
+                "Observation",
+                "Condition",
+                "MedicationStatement",
+                "MedicationRequest",
+                "AllergyIntolerance",
+                "DiagnosticReport",
+            }:
+                continue
+
+            is_outside, performer_name = _is_outside_facility_record(res, org_names)
+            obs_date = _iso_day(
+                res.get("effectiveDateTime")
+                or res.get("onsetDateTime")
+                or res.get("authoredOn")
+                or res.get("issued")
+                or res.get("recordedDate")
+            )
+            date_prefix = f"({obs_date}) " if obs_date else ""
+            if rt in {"Observation", "DiagnosticReport"}:
+                display, code_label = _coding_label(res.get("code"))
+                val = _format_shr_obs_value(res) if rt == "Observation" else str(res.get("status") or "final")
+                code_suffix = f" ({code_label})" if code_label else ""
+                origin = (
+                    f" [outside transfer-in from {performer_name}]"
+                    if is_outside
+                    else " [Central SHR IPS]"
+                )
+                line = f"{date_prefix}{display}{code_suffix}: {val}{origin}."
+            elif rt in {"MedicationStatement", "MedicationRequest"}:
+                display, code_label = _coding_label(res.get("medicationCodeableConcept"))
+                code_suffix = f" ({code_label})" if code_label else ""
+                line = f"{date_prefix}Medication: {display}{code_suffix} [Central SHR IPS]."
+            else:
+                display, code_label = _coding_label(res.get("code"))
+                code_suffix = f" ({code_label})" if code_label else ""
+                line = f"{date_prefix}{rt}: {display}{code_suffix} [Central SHR IPS]."
+
+            rec_id = rid or hashlib.sha256(line.encode("utf-8")).hexdigest()[:12]
+            rec = EvidenceRecord(
+                stable_id=f"shr:ips:{rt}:{rec_id}",
+                source=self.name,
+                source_priority=self.priority,
+                resource_type=rt,
+                resource_uuid=rec_id,
+                date=obs_date,
+                clinical_date=obs_date,
+                date_kind="clinical_event" if obs_date else None,
+                text=line,
+                mandatory=is_outside,
+                metadata={
+                    "title": f"{'Outside Transfer-In ' if is_outside else 'SHR IPS '}{rt}: {display}",
+                    "outside_transfer_in": is_outside,
+                },
+                raw=dict(res),
+            )
+            if is_outside:
+                outside_count += 1
+                records.append(rec)
+            elif solo_source:
+                recent_summary_items.append(rec)
+
+        if solo_source and recent_summary_items:
+            recent_summary_items.sort(key=lambda r: (r.date or "", r.stable_id), reverse=True)
+            records.extend(recent_summary_items[:15])
+
+        # 3. WHO SMART L3 CQL PlanDefinition/$apply
+        explicit_plan = request.cql_plan_definition is not None
+        plan_raw = (
+            request.cql_plan_definition.strip()
+            if request.cql_plan_definition is not None
+            else self.default_plan_definition
+        )
+        plan_id = "" if plan_raw.lower() in {"", "none", "off"} else plan_raw
+        cql_status = "disabled"
+        cql_actions: list[dict[str, str]] = []
+        if plan_id:
+            try:
+                apply_res = await self.client.apply_plan_definition(plan_id, patient_id)
+            except Exception as exc:
+                raise ContextSourceError(
+                    "context_source_failed",
+                    f"Central SHR CQL PlanDefinition/{plan_id}/$apply failed for {patient_id!r}: {exc}",
+                    source=self.name,
+                ) from exc
+            if apply_res is None:
+                if explicit_plan:
+                    raise ContextSourceError(
+                        "context_source_failed",
+                        f"Central SHR PlanDefinition {plan_id!r} was not found (HTTP 404).",
+                        source=self.name,
+                    )
+                cql_status = "not_found"
+            else:
+                cql_status = "evaluated"
+                careplan_id = str(apply_res.get("id") or plan_id).strip()
+                cql_actions = _extract_cql_actions(apply_res)
+                cp_date = _iso_day(apply_res.get("created"))
+                date_prefix = f"({cp_date}) " if cp_date else ""
+                for idx, act in enumerate(cql_actions, start=1):
+                    desc_part = f" — {act['description']}" if act["description"] else ""
+                    records.append(
+                        EvidenceRecord(
+                            stable_id=f"shr:CarePlan:{plan_id}:{idx}",
+                            source=self.name,
+                            source_priority=self.priority,
+                            resource_type="CarePlan",
+                            resource_uuid=careplan_id,
+                            date=cp_date,
+                            clinical_date=cp_date,
+                            date_kind="administrative" if cp_date else None,
+                            text=(
+                                f"{date_prefix}WHO SMART L3 CQL Recommendation "
+                                f"[{plan_id}]: {act['title']}{desc_part}"
+                            ),
+                            mandatory=True,
+                            metadata={"title": f"WHO SMART L3 CQL: {act['title']}"},
+                            raw=dict(apply_res),
+                        )
+                    )
+
+        source_metadata = {
+            self.name: {
+                "patient_id": patient_id,
+                "task_count": len(tasks),
+                "pending_task_count": pending_task_count,
+                "ips_entry_count": len(entries),
+                "outside_transfer_record_count": outside_count,
+                "cql_plan_definition": plan_id or None,
+                "cql_status": cql_status,
+                "cql_recommendation_count": len(cql_actions),
+            }
+        }
+        return EvidenceLedger(tuple(records), source_metadata=source_metadata)
+
+
 class SourceRegistry:
     def __init__(self, sources: Iterable[ContextSource]) -> None:
         self._sources = {source.name: source for source in sources}
@@ -842,6 +1249,16 @@ class SourceRegistry:
                     )
                 )
             )
+        if shr_config.enabled:
+            sources.append(
+                ShrFhirSource(
+                    ShrFhirClient(
+                        shr_config.base_url,
+                        timeout=shr_config.timeout_seconds,
+                    ),
+                    default_plan_definition=shr_config.default_plan_definition,
+                )
+            )
         return cls(sources)
 
     async def build_ledger(self, request: ContextRequest) -> EvidenceLedger:
@@ -854,6 +1271,7 @@ class SourceRegistry:
             sources=resolved_names,
             supplemental_sources=request.supplemental_sources,
             question=request.question,
+            cql_plan_definition=request.cql_plan_definition,
         )
         supp_names = set(request.supplemental_sources)
         primary_sources = tuple(
@@ -885,6 +1303,7 @@ class SourceRegistry:
                 question=request.question,
                 chart_codes=chart_codes,
                 chart_terms=chart_terms,
+                cql_plan_definition=request.cql_plan_definition,
             )
             for source in secondary_sources:
                 ledger_by_name[source.name] = await source.fetch(secondary_request)
